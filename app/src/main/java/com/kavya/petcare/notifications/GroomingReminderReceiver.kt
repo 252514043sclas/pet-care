@@ -39,6 +39,22 @@ class GroomingReminderReceiver : BroadcastReceiver() {
             return
         }
 
+        // 1. Session & Account Ownership Validation
+        val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
+        if (!session.isLoggedIn()) {
+            Log.w(TAG, "Suppressed grooming notification: User is logged out. Cancelling alarm $reminderId.")
+            GroomingNotificationScheduler.cancelReminder(context, reminderId)
+            return
+        }
+
+        val currentUserId = session.getUserId()
+        val reminderUserId = intent.getIntExtra(GroomingNotificationScheduler.EXTRA_USER_ID, -1)
+        if (reminderUserId != -1 && reminderUserId != currentUserId) {
+            Log.w(TAG, "Suppressed grooming notification: Reminder belongs to user $reminderUserId, but active user is $currentUserId. Cancelling alarm $reminderId.")
+            GroomingNotificationScheduler.cancelReminder(context, reminderId)
+            return
+        }
+
         // Verify if reminder is still enabled and not completed in local cache
         val cached = GroomingCacheStore.getReminders(context)
         val currentReminder = cached.find { it.id == reminderId }

@@ -23,29 +23,46 @@ class MealBootReceiver : BroadcastReceiver() {
         )
 
         if (action in validActions) {
+            val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
+            if (!session.isLoggedIn()) {
+                Log.d(TAG, "Device rebooted, but no user is currently logged in. Cancelling any residual alarms.")
+                MealNotificationScheduler.cancelAll(context)
+                GroomingNotificationScheduler.cancelAll(context)
+                return
+            }
+
+            val currentUserId = session.getUserId()
+            if (currentUserId <= 0) {
+                Log.w(TAG, "Invalid user ID on boot. Cancelling any residual alarms.")
+                MealNotificationScheduler.cancelAll(context)
+                GroomingNotificationScheduler.cancelAll(context)
+                return
+            }
+
             val petIds = FeedingScheduleStore.getAllStoredPetIds(context)
-            Log.d(TAG, "Restoring feeding schedule alarms for pets: $petIds")
+            Log.d(TAG, "Restoring feeding schedule alarms for user $currentUserId, pets: $petIds")
 
             petIds.forEach { petId ->
                 val schedules = FeedingScheduleStore.getSchedules(context, petId)
                 val petName = FeedingScheduleStore.getPetName(context, petId)
 
                 if (schedules.isNotEmpty()) {
-                    Log.d(TAG, "Re-scheduling ${schedules.size} meals for pet $petName (ID: $petId)")
+                    Log.d(TAG, "Re-scheduling ${schedules.size} meals for pet $petName (ID: $petId, User: $currentUserId)")
                     MealNotificationScheduler.rescheduleAllForPet(
                         context = context,
                         petId = petId,
                         petName = petName,
-                        schedules = schedules
+                        schedules = schedules,
+                        targetUserId = currentUserId
                     )
                 }
             }
 
-            // Restore grooming calendar reminders
+            // Restore grooming calendar reminders strictly for this authenticated user
             val groomingReminders = com.kavya.petcare.data.local.GroomingCacheStore.getReminders(context)
             if (groomingReminders.isNotEmpty()) {
-                Log.d(TAG, "Restoring ${groomingReminders.size} grooming reminders")
-                GroomingNotificationScheduler.rescheduleAll(context, groomingReminders)
+                Log.d(TAG, "Restoring ${groomingReminders.size} grooming reminders for user $currentUserId")
+                GroomingNotificationScheduler.rescheduleAll(context, groomingReminders, currentUserId)
             }
         }
     }

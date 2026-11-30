@@ -300,6 +300,10 @@ try {
         (new ReminderController())->toggle($user, (int)$matches[1]);
     }
 
+    if ($requestMethod === 'DELETE' && preg_match('#^/api/reminders/(\d+)$#', $uri, $matches)) {
+        (new ReminderController())->destroy($user, (int)$matches[1]);
+    }
+
     if ($requestMethod === 'GET' && $uri === '/api/reminders/calendar') {
         (new ReminderController())->calendar($user);
     }

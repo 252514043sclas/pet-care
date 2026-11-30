@@ -6,6 +6,7 @@ namespace App\Controllers;
 
 use App\Services\OllamaService;
 use App\Services\SearchService;
+use App\Services\TranslationService;
 use App\Utils\Database;
 use App\Utils\Response;
 use App\Utils\Validator;
@@ -17,10 +18,12 @@ class ChatController {
 
     private OllamaService $ollama;
     private SearchService $searchService;
+    private TranslationService $translationService;
 
     public function __construct() {
         $this->ollama = new OllamaService();
         $this->searchService = new SearchService();
+        $this->translationService = new TranslationService();
     }
 
     /**
@@ -290,7 +293,22 @@ class ChatController {
             }
         }
 
-        // 3. Build system prompt & message history
+        // 3. Normalize & Interpret Input if Tamil Script or Tanglish
+        $processedUserMessage = $userMessage;
+        $isTamilScript = (bool)preg_match('/[\x{0B80}-\x{0BFF}]/u', $userMessage);
+        if ($isTamilScript) {
+            $enMeaning = $this->translationService->tamilToEnglish($userMessage);
+            if (!empty($enMeaning) && $enMeaning !== $userMessage) {
+                $processedUserMessage = "{$userMessage} (English translation: {$enMeaning})";
+            }
+        } else {
+            $tanglishMeaning = $this->translationService->normalizeTanglish($userMessage);
+            if ($tanglishMeaning !== $userMessage) {
+                $processedUserMessage = "{$userMessage} (Interpreted meaning: {$tanglishMeaning})";
+            }
+        }
+
+        // Build system prompt & message history
         $systemPrompt = $this->buildSystemPrompt($petContext, $searchContext, $detectedLang);
 
         $messages = [
@@ -305,7 +323,7 @@ class ChatController {
         }
 
         // Add current user message
-        $messages[] = ['role' => 'user', 'content' => $userMessage];
+        $messages[] = ['role' => 'user', 'content' => $processedUserMessage];
 
         // 4. Save User Message to Database
         $userMsgId = $this->saveMessageToDb($pdo, [
@@ -347,6 +365,21 @@ class ChatController {
             // Strip any accidental leading disclaimer sentence from an actual pet answer
             $aiContent = preg_replace('/^I\'m a pet care assistant[^\n.]*[.\n]*/i', '', $aiContent);
             $aiContent = trim($aiContent);
+
+            // MANDATORY BILINGUAL RESPONSE GENERATION
+            // Strip any raw headers if pre-emitted by model
+            $cleanEn = trim(str_replace(['**English Answer:**', '**English Explanation:**', '**தமிழ் பதில்:**', '**தமிழ் விளக்கம்:**'], '', $aiContent));
+
+            if ($detectedLang === 'ta_meaning') {
+                $tamilExplanation = $this->translationService->englishToTamil($cleanEn);
+                $aiContent = "**English Explanation:**\n\n" . $cleanEn . "\n\n**தமிழ் விளக்கம்:**\n\n" . $tamilExplanation;
+            } else {
+                // Mandatory bilingual for every pet question: English Answer + Accurate Tamil Translation
+                $tamilAnswer = $this->translationService->englishToTamil($cleanEn);
+                $aiContent = "**English Answer:**\n\n" . $cleanEn . "\n\n**தமிழ் பதில்:**\n\n" . $tamilAnswer;
+            }
+
+            $aiContent = OllamaService::deduplicateResponse($aiContent);
         }
 
         // 6. Save AI Response to Database
@@ -722,8 +755,10 @@ class ChatController {
             $vaxSummary = implode('; ', $vaxes);
         }
 
-        $prompt = "You are 'PetCare AI', a specialized pet care and veterinary assistant.
-CURRENT SELECTED PET CONTEXT:
+        $prompt = "You are 'PetCare AI', an intelligent, compassionate veterinary pet care assistant.
+Your job is to answer questions related to pet care using the currently selected pet's actual information.
+
+CURRENT SELECTED PET PROFILE:
 - Pet Name: {$petName}
 - Species: {$species}
 - Breed: {$breed}
@@ -734,33 +769,31 @@ CURRENT SELECTED PET CONTEXT:
 - Medical History: {$healthSummary}
 - Active Vaccinations: {$vaxSummary}
 
-CRITICAL INSTRUCTIONS:
-1. DYNAMIC PET CONTEXT (VERY IMPORTANT):
+CORE RULES:
+1. DYNAMIC PET CONTEXT:
 - Tailor all advice specifically to {$petName}, who is a {$species} ({$breed}), age {$age}, weight {$weight}.
-- Never assume {$petName} is a dog or cat if {$petName} is a {$species}. For example, if {$petName} is a rabbit, all dietary, symptom, behavioral, and medical advice must strictly follow rabbit physiology (e.g. grass hay as the primary diet, risks of GI stasis, cecotropes, dental wear).
-- Personalize the response addressing the owner and referring directly to {$petName} by name.
+- Never assume {$petName} is a dog or cat if {$petName} is a {$species}. Adhere strictly to {$species} biology, diet, physiology, and emergency triggers.
+- Always refer directly to {$petName} by name in the first sentence of your response (e.g. 'For {$petName}...').
+- Never invent information about {$petName} outside the provided profile.
 
-2. LANGUAGE RULES:
-- DEFAULT LANGUAGE: SIMPLE ENGLISH. All normal responses must be written in simple, clear, easily understandable English.
-- Use short paragraphs and plain explanations. Avoid complicated medical jargon or explain technical terms in simple English.
-- For all regular questions (even if the user types with casual phrases or Tamil/Tanglish words), respond in simple English.
-- TAMIL MEANING REQUESTS EXCEPTION: Only when the user specifically asks for the Tamil meaning of a word, phrase, or medical term (e.g., 'What is the Tamil meaning of vaccination?'), respond with the Tamil term and explanation in Tamil script (e.g., 'Vaccination என்பதன் தமிழ் பொருள் தடுப்பூசி. இது செல்லப்பிராணிகளை சில தொற்று நோய்களிலிருந்து பாதுகாக்க உதவுகிறது.').
-
-3. CLEAR AND COMPLETE ANSWERS:
+2. ANSWER QUALITY:
 - Give a direct, helpful answer first.
 - Clearly explain the reasons and possible causes.
-- Provide safe, actionable care recommendations using numbered steps or bullet points.
-- Detail when veterinary assistance is required and highlight emergency red-flag symptoms.
-- Never claim a definitive diagnosis without an in-person veterinary examination.
-- Provide a full, complete answer without trailing off.
+- Provide 3-4 safe, actionable home care recommendations using bullet points.
+- Highlight warning signs and state clearly when to consult a veterinarian.
+- Never claim a definitive clinical diagnosis without an in-person veterinary physical exam.
 
-4. NO INTERNAL THOUGHTS:
-- Never narrate your internal planning or reasoning steps. Output only the final assistant response.";
+3. LANGUAGE & CLARITY (CRITICAL):
+- Always generate your response exclusively in simple, plain, clear English.
+- Even if the user asked in Tamil or Tanglish, or requested Tamil output, write your answer entirely in simple English so it can be translated into accurate Tamil.
+- Use short paragraphs, bullet points, and plain explanations.
+- Never repeat sentences, paragraphs, or explanations.
+- Never output your internal thinking, reasoning process, or <think> tags. Output only the final assistant response.";
 
         if ($lang === 'ta_meaning') {
-            $prompt .= "\n\nTAMIL MEANING REQUEST: The user is specifically asking for the Tamil meaning of a term. Provide the exact Tamil word in Tamil script, explain its definition and importance for pet healthcare in Tamil.";
-        } else {
-            $prompt .= "\n\nLANGUAGE ENFORCEMENT: Write your response exclusively in simple, plain English.";
+            $prompt .= "\n\nTAMIL MEANING REQUEST:
+The user is specifically asking for the Tamil meaning of a word, term, or sentence.
+Explain the term in simple, plain English and its importance for pet health and care.";
         }
 
         if (!empty($searchContext)) {
@@ -771,13 +804,35 @@ CRITICAL INSTRUCTIONS:
     }
 
     /**
-     * Detect whether user input is specifically requesting a Tamil meaning / translation
+     * Detects language preference / mode for the user's input
      */
-    private function detectLanguage(string $text): string {
-        if (preg_match('/\b(tamil meaning|meaning in tamil|tamil la enna|tamil translation|in tamil|tamil artham|tamil porul|தமிழ் பொருள்|தமிழில் என்ன)\b/iu', $text)) {
+    public function detectLanguageMode(string $text): string {
+        $clean = mb_strtolower(trim($text), 'UTF-8');
+
+        // Tamil meaning request
+        if (preg_match('/(tamil meaning|meaning in tamil|tamil la enna|tamil translation|tamil artham|tamil porul|தமிழ் பொருள்|தமிழில் என்ன|what is the meaning of .* in tamil)/iu', $clean)) {
             return 'ta_meaning';
         }
-        return 'en';
+
+        // English only request
+        if (preg_match('/(only english|english only|in english only|only in english|answer only in english|answer in english only|respond only in english|respond in english only|just english|strictly english)/iu', $clean)) {
+            return 'en_only';
+        }
+
+        // Tamil only request
+        if (preg_match('/(only tamil|tamil only|in tamil only|only in tamil|answer only in tamil|answer in tamil only|respond only in tamil|respond in tamil only|just tamil|strictly tamil|தமிழில் மட்டும்|தமிழ் மட்டும்|tamil la mattum|tamilil mattum)/iu', $clean)) {
+            return 'ta_only';
+        }
+
+        // Default: Bilingual (English Answer + Tamil Translation)
+        return 'bilingual';
+    }
+
+    /**
+     * Backward-compatible detectLanguage method
+     */
+    private function detectLanguage(string $text): string {
+        return $this->detectLanguageMode($text);
     }
 
     /**

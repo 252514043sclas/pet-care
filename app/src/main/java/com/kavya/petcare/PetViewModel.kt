@@ -100,13 +100,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     val userAvatarUrl: StateFlow<String?> = _userAvatarUrl.asStateFlow()
 
     // Reminders StateFlow
-    private val _reminders = MutableStateFlow<List<CareReminder>>(
-        listOf(
-            CareReminder("1", "Morning Timothy Hay & Greens", "8:00 AM"),
-            CareReminder("2", "Fur Brushing & Nail Check", "5:30 PM"),
-            CareReminder("3", "Evening Fresh Water Refill", "8:00 PM")
-        )
-    )
+    private val _reminders = MutableStateFlow<List<CareReminder>>(emptyList())
     val reminders: StateFlow<List<CareReminder>> = _reminders.asStateFlow()
 
     // Meals StateFlow (NO hardcoded dummy data)
@@ -205,26 +199,27 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     val isLoadingVaccines: StateFlow<Boolean> = _isLoadingVaccines.asStateFlow()
 
     init {
-        // Hydrate grooming reminders from cache for immediate instant load
-        val cachedGrooming = GroomingCacheStore.getReminders(getApplication())
-        if (cachedGrooming.isNotEmpty()) {
-            _groomingReminders.value = cachedGrooming
-        }
+        // Only load and restore user data if there is an active session
+        if (session.isLoggedIn()) {
+            val cachedGrooming = GroomingCacheStore.getReminders(getApplication())
+            if (cachedGrooming.isNotEmpty()) {
+                _groomingReminders.value = cachedGrooming
+            }
 
-        // If user already has a session or on launch, fetch live data from backend
-        refreshDashboard()
-        loadAllPets()
-        loadPreferences()
-        loadSafeToxicFoods()
-        loadCalendarTasks()
-        loadGroomingReminders()
-        loadConditionDetail(1)
-        loadMealSchedules()
-        loadDietSummary()
-        loadWeightHistory()
-        loadMealHistory()
-        loadHealthScore()
-        loadVaccinations()
+            refreshDashboard()
+            loadAllPets()
+            loadPreferences()
+            loadSafeToxicFoods()
+            loadCalendarTasks()
+            loadGroomingReminders()
+            loadConditionDetail(1)
+            loadMealSchedules()
+            loadDietSummary()
+            loadWeightHistory()
+            loadMealHistory()
+            loadHealthScore()
+            loadVaccinations()
+        }
     }
 
     // ----------------------------------------------------
@@ -234,6 +229,10 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isLoading.value = true
             _errorMessage.value = null
+
+            // Clean slate: cancel any residual alarms from prior session
+            com.kavya.petcare.notifications.AccountNotificationManager.cancelAllScheduledNotifications(getApplication())
+
             val result = repository.login(email, pass)
             _isLoading.value = false
             result.onSuccess { authData ->
@@ -256,8 +255,20 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                     _activePet.value = PetProfile()
                     session.clearActivePet()
                 }
+
+                // Sync and schedule notifications strictly for this user's active reminders
+                com.kavya.petcare.notifications.AccountNotificationManager.syncUserNotifications(
+                    context = getApplication(),
+                    userId = authData.user.id,
+                    repository = repository,
+                    scope = viewModelScope
+                )
+
                 refreshDashboard()
                 loadAllPets()
+                loadPreferences()
+                loadGroomingReminders()
+                loadMealSchedules()
                 onSuccess()
             }.onFailure { err ->
                 _errorMessage.value = err.message
@@ -270,11 +281,19 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isLoading.value = true
             _errorMessage.value = null
+
+            // Clean slate: ensure zero alarms exist for a new registration
+            com.kavya.petcare.notifications.AccountNotificationManager.cancelAllScheduledNotifications(getApplication())
+
             val result = repository.register(name, email, pass)
             _isLoading.value = false
             result.onSuccess {
                 _activePet.value = PetProfile()
                 _allPets.value = emptyList()
+                _reminders.value = emptyList()
+                _groomingReminders.value = emptyList()
+                _mealSchedules.value = emptyList()
+                _meals.value = emptyList()
                 session.clearActivePet()
                 onSuccess()
             }.onFailure { err ->
@@ -622,18 +641,26 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     fun logout(onComplete: () -> Unit) {
         viewModelScope.launch {
             _isLoading.value = true
+
+            // 1. Cancel all scheduled alarms and clear notification cache
+            com.kavya.petcare.notifications.AccountNotificationManager.cancelAllScheduledNotifications(getApplication())
+
             repository.logout()
             com.kavya.petcare.ui.components.PetImageLoader.clearMemoryCache()
             WeightMealCacheStore.clearAll(getApplication())
             _activePet.value = PetProfile()
             _userAvatarUrl.value = null
             _allPets.value = emptyList()
+            _reminders.value = emptyList()
+            _groomingReminders.value = emptyList()
+            _mealSchedules.value = emptyList()
             _weightOverview.value = null
             _weightEntries.value = emptyList()
             _weightHistory.value = emptyList()
             _mealHistory.value = emptyList()
             _meals.value = emptyList()
             _foodAnalysis.value = null
+            session.clearSession()
             resetShared()
             _isLoading.value = false
             onComplete()
@@ -810,7 +837,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                 _groomingReminders.value = reminders
                 _isLoadingGrooming.value = false
                 GroomingCacheStore.saveReminders(getApplication(), reminders)
-                GroomingNotificationScheduler.rescheduleAll(getApplication(), reminders)
+                GroomingNotificationScheduler.rescheduleAll(getApplication(), reminders, session.getUserId())
                 onComplete?.invoke()
             }.onFailure { err ->
                 _isLoadingGrooming.value = false
@@ -849,7 +876,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                 _groomingReminders.value = listOf(newReminder) + _groomingReminders.value.filter { it.id != newReminder.id }
                 GroomingCacheStore.upsertReminder(getApplication(), newReminder)
                 if (newReminder.notificationEnabled && !newReminder.isCompleted) {
-                    GroomingNotificationScheduler.scheduleReminder(getApplication(), newReminder)
+                    GroomingNotificationScheduler.scheduleReminder(getApplication(), newReminder, session.getUserId())
                 }
                 refreshDashboard()
                 onDone(true, null)
@@ -887,7 +914,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                 _groomingReminders.value = _groomingReminders.value.map { if (it.id == id) updated else it }
                 GroomingCacheStore.upsertReminder(getApplication(), updated)
                 if (updated.notificationEnabled && !updated.isCompleted) {
-                    GroomingNotificationScheduler.scheduleReminder(getApplication(), updated)
+                    GroomingNotificationScheduler.scheduleReminder(getApplication(), updated, session.getUserId())
                 } else {
                     GroomingNotificationScheduler.cancelReminder(getApplication(), id)
                 }
@@ -917,7 +944,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                 _groomingReminders.value = _groomingReminders.value.map { if (it.id == id) updated else it }
                 GroomingCacheStore.upsertReminder(getApplication(), updated)
                 if (updated.notificationEnabled && !updated.isCompleted) {
-                    GroomingNotificationScheduler.scheduleReminder(getApplication(), updated)
+                    GroomingNotificationScheduler.scheduleReminder(getApplication(), updated, session.getUserId())
                 }
                 refreshDashboard()
                 onDone?.invoke(true, null)
@@ -961,7 +988,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             repository.getMealSchedule(targetPetId).onSuccess { list ->
                 _mealSchedules.value = list
                 FeedingScheduleStore.saveSchedules(getApplication(), targetPetId, list, petName)
-                MealNotificationScheduler.rescheduleAllForPet(getApplication(), targetPetId, petName, list)
+                MealNotificationScheduler.rescheduleAllForPet(getApplication(), targetPetId, petName, list, session.getUserId())
             }
             loadDietSummary(targetPetId)
         }
@@ -1009,7 +1036,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                 _mealSchedules.value = updatedList
                 FeedingScheduleStore.updateScheduleInCache(getApplication(), targetPetId, created)
                 if (created.isReminderEnabled == 1) {
-                    MealNotificationScheduler.scheduleMealReminder(getApplication(), created, petName, targetPetId)
+                    MealNotificationScheduler.scheduleMealReminder(getApplication(), created, petName, targetPetId, session.getUserId())
                 }
                 loadDietSummary()
                 onSuccess?.invoke()
@@ -1052,7 +1079,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                 _mealSchedules.value = updatedList
                 FeedingScheduleStore.updateScheduleInCache(getApplication(), targetPetId, updated)
                 if (updated.isReminderEnabled == 1) {
-                    MealNotificationScheduler.scheduleMealReminder(getApplication(), updated, petName, targetPetId)
+                    MealNotificationScheduler.scheduleMealReminder(getApplication(), updated, petName, targetPetId, session.getUserId())
                 } else {
                     MealNotificationScheduler.cancelMealReminder(getApplication(), targetPetId, updated.id)
                 }
@@ -1094,7 +1121,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         FeedingScheduleStore.updateScheduleInCache(getApplication(), targetPetId, optimistic)
 
         if (newStatus == 1) {
-            MealNotificationScheduler.scheduleMealReminder(getApplication(), optimistic, petName, targetPetId)
+            MealNotificationScheduler.scheduleMealReminder(getApplication(), optimistic, petName, targetPetId, session.getUserId())
         } else {
             MealNotificationScheduler.cancelMealReminder(getApplication(), targetPetId, id)
         }
@@ -1110,7 +1137,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                 _mealSchedules.value = _mealSchedules.value.map { if (it.id == id) current else it }
                 FeedingScheduleStore.updateScheduleInCache(getApplication(), targetPetId, current)
                 if (current.isReminderEnabled == 1) {
-                    MealNotificationScheduler.scheduleMealReminder(getApplication(), current, petName, targetPetId)
+                    MealNotificationScheduler.scheduleMealReminder(getApplication(), current, petName, targetPetId, session.getUserId())
                 } else {
                     MealNotificationScheduler.cancelMealReminder(getApplication(), targetPetId, id)
                 }

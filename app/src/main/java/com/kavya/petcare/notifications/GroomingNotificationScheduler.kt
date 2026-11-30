@@ -21,12 +21,30 @@ object GroomingNotificationScheduler {
 
     const val ACTION_GROOMING_REMINDER = "com.kavya.petcare.ACTION_GROOMING_REMINDER"
 
+    const val EXTRA_USER_ID = "EXTRA_USER_ID"
     const val EXTRA_REMINDER_ID = "EXTRA_REMINDER_ID"
     const val EXTRA_PET_ID = "EXTRA_PET_ID"
     const val EXTRA_PET_NAME = "EXTRA_PET_NAME"
     const val EXTRA_ACTIVITY_NAME = "EXTRA_ACTIVITY_NAME"
     const val EXTRA_REMINDER_DATE = "EXTRA_REMINDER_DATE"
     const val EXTRA_REMINDER_TIME = "EXTRA_REMINDER_TIME"
+
+    private const val PREF_SCHEDULED_ALARMS = "petcare_scheduled_grooming_alarms"
+    private const val KEY_ALARM_IDS = "grooming_alarm_ids"
+
+    private fun trackScheduledId(context: Context, reminderId: Int) {
+        val prefs = context.getSharedPreferences(PREF_SCHEDULED_ALARMS, Context.MODE_PRIVATE)
+        val current = prefs.getStringSet(KEY_ALARM_IDS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        current.add(reminderId.toString())
+        prefs.edit().putStringSet(KEY_ALARM_IDS, current).apply()
+    }
+
+    private fun untrackScheduledId(context: Context, reminderId: Int) {
+        val prefs = context.getSharedPreferences(PREF_SCHEDULED_ALARMS, Context.MODE_PRIVATE)
+        val current = prefs.getStringSet(KEY_ALARM_IDS, emptySet())?.toMutableSet() ?: return
+        current.remove(reminderId.toString())
+        prefs.edit().putStringSet(KEY_ALARM_IDS, current).apply()
+    }
 
     fun createNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -98,7 +116,16 @@ object GroomingNotificationScheduler {
         return null
     }
 
-    fun scheduleReminder(context: Context, reminder: GroomingReminderDto) {
+    fun scheduleReminder(context: Context, reminder: GroomingReminderDto, targetUserId: Int? = null) {
+        val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
+        val userId = targetUserId ?: (if (reminder.userId > 0) reminder.userId else session.getUserId())
+
+        if (userId <= 0 || !session.isLoggedIn()) {
+            Log.w(TAG, "Cannot schedule reminder: No authenticated user session (reminder ID: ${reminder.id})")
+            cancelReminder(context, reminder.id)
+            return
+        }
+
         if (!reminder.notificationEnabled || reminder.isCompleted) {
             cancelReminder(context, reminder.id)
             return
@@ -122,6 +149,7 @@ object GroomingNotificationScheduler {
 
         val intent = Intent(context, GroomingReminderReceiver::class.java).apply {
             action = ACTION_GROOMING_REMINDER
+            putExtra(EXTRA_USER_ID, userId)
             putExtra(EXTRA_REMINDER_ID, reminder.id)
             putExtra(EXTRA_PET_ID, reminder.petId)
             putExtra(EXTRA_PET_NAME, reminder.petName)
@@ -152,7 +180,8 @@ object GroomingNotificationScheduler {
                     pendingIntent
                 )
             }
-            Log.d(TAG, "Scheduled grooming reminder for '${reminder.activity}' at $targetMillis")
+            trackScheduledId(context, reminder.id)
+            Log.d(TAG, "Scheduled grooming reminder for '${reminder.activity}' at $targetMillis for user $userId")
         } catch (se: SecurityException) {
             Log.e(TAG, "SecurityException: SCHEDULE_EXACT_ALARM permission missing: ${se.message}")
             try {
@@ -161,6 +190,7 @@ object GroomingNotificationScheduler {
                     targetMillis,
                     pendingIntent
                 )
+                trackScheduledId(context, reminder.id)
             } catch (e: Exception) {
                 Log.e(TAG, "Fallback alarm scheduling failed: ${e.message}")
             }
@@ -186,12 +216,36 @@ object GroomingNotificationScheduler {
             pendingIntent.cancel()
             Log.d(TAG, "Cancelled alarm for reminder ID: $reminderId")
         }
+        untrackScheduledId(context, reminderId)
     }
 
-    fun rescheduleAll(context: Context, reminders: List<GroomingReminderDto>) {
+    fun cancelAll(context: Context) {
+        try {
+            val prefs = context.getSharedPreferences(PREF_SCHEDULED_ALARMS, Context.MODE_PRIVATE)
+            val tracked = prefs.getStringSet(KEY_ALARM_IDS, emptySet()) ?: emptySet()
+            tracked.forEach { idStr ->
+                idStr.toIntOrNull()?.let { cancelReminder(context, it) }
+            }
+            prefs.edit().clear().apply()
+
+            val cached = com.kavya.petcare.data.local.GroomingCacheStore.getReminders(context)
+            cached.forEach { reminder ->
+                cancelReminder(context, reminder.id)
+            }
+            Log.d(TAG, "Successfully cancelled all tracked grooming alarms.")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error cancelling all grooming alarms: ${e.message}")
+        }
+    }
+
+    fun rescheduleAll(context: Context, reminders: List<GroomingReminderDto>, targetUserId: Int? = null) {
+        val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
+        val activeUserId = targetUserId ?: session.getUserId()
+
         reminders.forEach { reminder ->
-            if (reminder.notificationEnabled && !reminder.isCompleted) {
-                scheduleReminder(context, reminder)
+            val reminderUser = if (reminder.userId > 0) reminder.userId else activeUserId
+            if (activeUserId > 0 && reminderUser == activeUserId && reminder.notificationEnabled && !reminder.isCompleted) {
+                scheduleReminder(context, reminder, activeUserId)
             } else {
                 cancelReminder(context, reminder.id)
             }

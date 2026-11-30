@@ -24,8 +24,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
 import com.kavya.petcare.data.repository.PetCareRepository
 import com.kavya.petcare.data.session.SessionManager
+import com.kavya.petcare.notifications.AccountNotificationManager
 import com.kavya.petcare.ui.EmeraldDark
 import com.kavya.petcare.ui.MintLight
 import com.kavya.petcare.ui.MintSage
@@ -70,12 +72,22 @@ class SplashActivity : ComponentActivity() {
                             delay(remainingDelay)
 
                             if (isValid && session.isLoggedIn()) {
+                                // Resynchronize active user's notifications on startup
+                                AccountNotificationManager.syncUserNotifications(
+                                    context = this@SplashActivity,
+                                    userId = session.getUserId(),
+                                    repository = repository,
+                                    scope = lifecycleScope
+                                )
                                 val intent = Intent(this@SplashActivity, HomeDashboardActivity::class.java).apply {
                                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
                                 }
                                 startActivity(intent)
                                 finish()
                             } else {
+                                // Expired session: cancel any pending alarms and clear session
+                                AccountNotificationManager.cancelAllScheduledNotifications(this@SplashActivity)
+                                session.clearSession()
                                 val intent = Intent(this@SplashActivity, LoginActivity::class.java).apply {
                                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
                                 }
@@ -83,6 +95,7 @@ class SplashActivity : ComponentActivity() {
                                 finish()
                             }
                         } else if (session.isOnboardingCompleted()) {
+                            AccountNotificationManager.cancelAllScheduledNotifications(this@SplashActivity)
                             delay(900L)
                             val intent = Intent(this@SplashActivity, LoginActivity::class.java).apply {
                                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK

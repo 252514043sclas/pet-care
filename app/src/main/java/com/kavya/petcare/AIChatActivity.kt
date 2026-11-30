@@ -866,12 +866,16 @@ fun ChatMessageBubble(
                     }
 
                     // Message text
-                    Text(
-                        text = msg.message,
-                        color = if (isUser) Color.White else TextPrimary,
-                        fontSize = 14.sp,
-                        lineHeight = 21.sp
-                    )
+                    if (!isUser && (msg.message.contains("**English Answer:**") || msg.message.contains("**தமிழ் பதில்:**") || msg.message.contains("**English Explanation:**") || msg.message.contains("**தமிழ் விளக்கம்:**"))) {
+                        BilingualChatMessageContent(text = msg.message)
+                    } else {
+                        Text(
+                            text = msg.message,
+                            color = if (isUser) Color.White else TextPrimary,
+                            fontSize = 14.sp,
+                            lineHeight = 21.sp
+                        )
+                    }
 
                     // Citing live web search sources if present
                     if (msg.sources.isNotEmpty()) {
@@ -901,6 +905,107 @@ fun ChatMessageBubble(
                 modifier = Modifier.padding(horizontal = 4.dp)
             )
         }
+    }
+}
+
+@Composable
+fun BilingualChatMessageContent(text: String) {
+    val isExplanation = text.contains("**English Explanation:**") || text.contains("**தமிழ் விளக்கம்:**")
+    val splitDelimiter = if (isExplanation) "**தமிழ் விளக்கம்:**" else "**தமிழ் பதில்:**"
+
+    if (text.contains(splitDelimiter)) {
+        val parts = text.split(splitDelimiter)
+        val rawEnglish = parts[0]
+            .replace("**English Answer:**", "")
+            .replace("**English Explanation:**", "")
+            .trim()
+        val rawTamil = if (parts.size > 1) parts[1].trim() else ""
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // English Section Header
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(bottom = 6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = EmeraldPrimary.copy(alpha = 0.12f),
+                    border = BorderStroke(0.5.dp, EmeraldPrimary.copy(alpha = 0.3f))
+                ) {
+                    Text(
+                        text = "EN",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = EmeraldPrimary,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (isExplanation) "English Explanation" else "English Answer",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = EmeraldDark
+                )
+            }
+
+            // English Text
+            Text(
+                text = rawEnglish,
+                color = TextPrimary,
+                fontSize = 14.sp,
+                lineHeight = 21.sp
+            )
+
+            if (rawTamil.isNotBlank()) {
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+                Spacer(Modifier.height(10.dp))
+
+                // Tamil Section Header
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MintSage.copy(alpha = 0.15f),
+                        border = BorderStroke(0.5.dp, MintSage.copy(alpha = 0.4f))
+                    ) {
+                        Text(
+                            text = "தமிழ்",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MintSage,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (isExplanation) "தமிழ் விளக்கம்" else "தமிழ் பதில்",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = EmeraldDark
+                    )
+                }
+
+                // Tamil Text with comfortable typography
+                Text(
+                    text = rawTamil,
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    lineHeight = 23.sp
+                )
+            }
+        }
+    } else {
+        // Fallback for regular or un-split messages
+        Text(
+            text = text,
+            color = TextPrimary,
+            fontSize = 14.sp,
+            lineHeight = 21.sp
+        )
     }
 }
 

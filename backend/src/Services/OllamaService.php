@@ -88,9 +88,10 @@ class OllamaService {
             'num_gpu' => $this->numGpu,
             'num_thread' => $this->numThreads,
             'num_ctx' => 2048,
-            'num_predict' => 850,
-            'temperature' => 0.1,
-            'repeat_penalty' => 1.15,
+            'num_predict' => 700,
+            'temperature' => 0.3,
+            'repeat_penalty' => 1.25,
+            'repeat_last_n' => 128,
             'top_p' => 0.9,
             'top_k' => 40,
         ], $extraOptions);
@@ -147,7 +148,7 @@ class OllamaService {
             }
             $content = preg_replace('/<think>.*?<\/think>/is', '', $content);
             $content = preg_replace('/^(?:(?:The user|First,?\s*(?:I need|let\'s)|Now,?\s*let\'s|Wait|From the dossier|Let me|Okay|As a|I need to|I will|I should)[^\n]*\n*)+/is', '', trim($content));
-            $content = trim($content);
+            $content = self::deduplicateResponse($content);
         }
 
         return [
@@ -269,7 +270,7 @@ You MUST structure your response strictly in the following format:
             $content = preg_replace('/<think>.*?<\/think>/is', '', $content);
             // Remove leading third-person narrator internal monologue if emitted
             $content = preg_replace('/^(?:(?:The user|First,?\s*I need|Wait|From the dossier|Let me|Okay|As a|I need to|I will|I should)[^\n]*\n*)+/is', '', trim($content));
-            $content = trim($content);
+            $content = self::deduplicateResponse($content);
         }
 
         // Fallback: if model's reasoning filled thinking before final content tag
@@ -288,6 +289,7 @@ You MUST structure your response strictly in the following format:
                 $cleaned = preg_replace('/^(?:(?:The user|First,? I|Wait,?|From the dossier|Let me|Okay,?|Hmm,?)[^\n]*\n*)+/is', '', $thinking);
                 $content = !empty(trim($cleaned)) ? trim($cleaned) : $thinking;
             }
+            $content = self::deduplicateResponse($content);
         }
 
         return [
@@ -299,5 +301,79 @@ You MUST structure your response strictly in the following format:
             'eval_count' => $data['eval_count'] ?? 0,
             'elapsed' => $elapsed
         ];
+    }
+
+    /**
+     * Deduplicates repeating paragraphs, looping sentences, and duplicate sections
+     */
+    public static function deduplicateResponse(string $text): string {
+        $text = trim($text);
+        if (empty($text)) {
+            return '';
+        }
+
+        // Clean out CJK Chinese characters accidentally emitted by multilingual 2B models
+        $text = preg_replace('/[\x{4e00}-\x{9fff}]+/u', '', $text);
+
+        // Split by paragraphs
+        $paragraphs = preg_split("/(\r\n|\n|\r){2,}/u", $text);
+        $seen = [];
+        $unique = [];
+
+        foreach ($paragraphs as $para) {
+            $trimmed = trim($para);
+            if (empty($trimmed)) continue;
+
+            // Normalized representation for paragraph deduplication
+            $norm = mb_strtolower(preg_replace('/[\s\p{P}]+/u', '', $trimmed), 'UTF-8');
+            if (mb_strlen($norm) > 10 && isset($seen[$norm])) {
+                // Duplicate paragraph found, skip it!
+                continue;
+            }
+            $seen[$norm] = true;
+
+            // Check if there are duplicate repeating sentences inside this paragraph
+            $sentences = preg_split('/(?<=[.!?।॥\n])\s+/u', $trimmed);
+            if (count($sentences) > 2) {
+                $seenS = [];
+                $uniqueS = [];
+                foreach ($sentences as $s) {
+                    $trimS = trim($s);
+                    if (empty($trimS)) continue;
+                    $normS = mb_strtolower(preg_replace('/[\s\p{P}]+/u', '', $trimS), 'UTF-8');
+                    if (mb_strlen($normS) > 8 && isset($seenS[$normS])) {
+                        continue;
+                    }
+                    $seenS[$normS] = true;
+                    $uniqueS[] = $trimS;
+                }
+                $trimmed = implode(' ', $uniqueS);
+            }
+
+            $unique[] = $trimmed;
+        }
+
+        $result = implode("\n\n", $unique);
+
+        // Ensure headers appear at most once
+        $tamilHeader = '**தமிழ் பதில்:**';
+        $p1 = mb_strpos($result, $tamilHeader);
+        if ($p1 !== false) {
+            $p2 = mb_strpos($result, $tamilHeader, $p1 + mb_strlen($tamilHeader));
+            if ($p2 !== false) {
+                $result = trim(mb_substr($result, 0, $p2));
+            }
+        }
+
+        $engHeader = '**English Answer:**';
+        $ep1 = mb_strpos($result, $engHeader);
+        if ($ep1 !== false) {
+            $ep2 = mb_strpos($result, $engHeader, $ep1 + mb_strlen($engHeader));
+            if ($ep2 !== false) {
+                $result = trim(mb_substr($result, 0, $ep2));
+            }
+        }
+
+        return trim($result);
     }
 }

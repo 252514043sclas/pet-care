@@ -19,6 +19,7 @@ object MealNotificationScheduler {
 
     const val ACTION_MEAL_REMINDER = "com.kavya.petcare.ACTION_MEAL_REMINDER"
 
+    const val EXTRA_USER_ID = "EXTRA_USER_ID"
     const val EXTRA_SCHEDULE_ID = "EXTRA_SCHEDULE_ID"
     const val EXTRA_PET_ID = "EXTRA_PET_ID"
     const val EXTRA_PET_NAME = "EXTRA_PET_NAME"
@@ -26,6 +27,23 @@ object MealNotificationScheduler {
     const val EXTRA_FOOD_NAME = "EXTRA_FOOD_NAME"
     const val EXTRA_FOOD_QUANTITY = "EXTRA_FOOD_QUANTITY"
     const val EXTRA_SCHEDULED_TIME = "EXTRA_SCHEDULED_TIME"
+
+    private const val PREF_SCHEDULED_ALARMS = "petcare_scheduled_meal_alarms"
+    private const val KEY_MEAL_KEYS = "meal_alarm_keys"
+
+    private fun trackScheduledKey(context: Context, petId: Int, scheduleId: Int) {
+        val prefs = context.getSharedPreferences(PREF_SCHEDULED_ALARMS, Context.MODE_PRIVATE)
+        val current = prefs.getStringSet(KEY_MEAL_KEYS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        current.add("$petId:$scheduleId")
+        prefs.edit().putStringSet(KEY_MEAL_KEYS, current).apply()
+    }
+
+    private fun untrackScheduledKey(context: Context, petId: Int, scheduleId: Int) {
+        val prefs = context.getSharedPreferences(PREF_SCHEDULED_ALARMS, Context.MODE_PRIVATE)
+        val current = prefs.getStringSet(KEY_MEAL_KEYS, emptySet())?.toMutableSet() ?: return
+        current.remove("$petId:$scheduleId")
+        prefs.edit().putStringSet(KEY_MEAL_KEYS, current).apply()
+    }
 
     fun createNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -92,8 +110,18 @@ object MealNotificationScheduler {
         context: Context,
         schedule: MealScheduleDto,
         petName: String,
-        petId: Int
+        petId: Int,
+        targetUserId: Int? = null
     ) {
+        val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
+        val userId = targetUserId ?: session.getUserId()
+
+        if (userId <= 0 || !session.isLoggedIn()) {
+            Log.w(TAG, "Cannot schedule meal reminder: No authenticated user session (schedule ID: ${schedule.id})")
+            cancelMealReminder(context, petId, schedule.id)
+            return
+        }
+
         if (schedule.isReminderEnabled != 1) {
             cancelMealReminder(context, petId, schedule.id)
             return
@@ -107,6 +135,7 @@ object MealNotificationScheduler {
 
         val intent = Intent(context, MealReminderReceiver::class.java).apply {
             action = ACTION_MEAL_REMINDER
+            putExtra(EXTRA_USER_ID, userId)
             putExtra(EXTRA_SCHEDULE_ID, schedule.id)
             putExtra(EXTRA_PET_ID, petId)
             putExtra(EXTRA_PET_NAME, petName)
@@ -135,11 +164,13 @@ object MealNotificationScheduler {
             } else {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerTime, pendingIntent)
             }
-            Log.d(TAG, "Scheduled reminder for ${schedule.mealName} (ID: ${schedule.id}, Pet: $petName) at ${calendar.time}")
+            trackScheduledKey(context, petId, schedule.id)
+            Log.d(TAG, "Scheduled reminder for ${schedule.mealName} (ID: ${schedule.id}, Pet: $petName, User: $userId) at ${calendar.time}")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to schedule exact alarm: ${e.message}, falling back", e)
             try {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerTime, pendingIntent)
+                trackScheduledKey(context, petId, schedule.id)
             } catch (ex: Exception) {
                 Log.e(TAG, "Fallback alarm failed: ${ex.message}", ex)
             }
@@ -157,8 +188,15 @@ object MealNotificationScheduler {
         mealName: String,
         foodName: String,
         foodQuantity: String,
-        scheduledTime: String
+        scheduledTime: String,
+        userId: Int
     ) {
+        val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
+        if (!session.isLoggedIn() || session.getUserId() != userId || userId <= 0) {
+            Log.w(TAG, "Skipping daily re-arm: user session inactive or mismatch (expected: $userId, active: ${session.getUserId()})")
+            return
+        }
+
         val calendar = parseTimeToCalendar(scheduledTime)
         // Ensure it's in the future
         if (calendar.timeInMillis <= System.currentTimeMillis()) {
@@ -170,6 +208,7 @@ object MealNotificationScheduler {
 
         val intent = Intent(context, MealReminderReceiver::class.java).apply {
             action = ACTION_MEAL_REMINDER
+            putExtra(EXTRA_USER_ID, userId)
             putExtra(EXTRA_SCHEDULE_ID, scheduleId)
             putExtra(EXTRA_PET_ID, petId)
             putExtra(EXTRA_PET_NAME, petName)
@@ -198,7 +237,8 @@ object MealNotificationScheduler {
             } else {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerTime, pendingIntent)
             }
-            Log.d(TAG, "Re-armed daily alarm for $mealName (ID: $scheduleId, Pet: $petName) at ${calendar.time}")
+            trackScheduledKey(context, petId, scheduleId)
+            Log.d(TAG, "Re-armed daily alarm for $mealName (ID: $scheduleId, Pet: $petName, User: $userId) at ${calendar.time}")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to re-arm alarm: ${e.message}", e)
         }
@@ -221,17 +261,49 @@ object MealNotificationScheduler {
             pendingIntent.cancel()
             Log.d(TAG, "Canceled reminder for schedule ID $scheduleId (Pet ID: $petId)")
         }
+        untrackScheduledKey(context, petId, scheduleId)
+    }
+
+    fun cancelAll(context: Context) {
+        try {
+            val prefs = context.getSharedPreferences(PREF_SCHEDULED_ALARMS, Context.MODE_PRIVATE)
+            val tracked = prefs.getStringSet(KEY_MEAL_KEYS, emptySet()) ?: emptySet()
+            tracked.forEach { key ->
+                val parts = key.split(":")
+                if (parts.size == 2) {
+                    val pId = parts[0].toIntOrNull() ?: 1
+                    val sId = parts[1].toIntOrNull() ?: 1
+                    cancelMealReminder(context, pId, sId)
+                }
+            }
+            prefs.edit().clear().apply()
+
+            val storedPetIds = FeedingScheduleStore.getAllStoredPetIds(context)
+            storedPetIds.forEach { petId ->
+                val schedules = FeedingScheduleStore.getSchedules(context, petId)
+                schedules.forEach { s ->
+                    cancelMealReminder(context, petId, s.id)
+                }
+            }
+            Log.d(TAG, "Successfully cancelled all tracked meal schedule alarms.")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error cancelling all meal schedule alarms: ${e.message}")
+        }
     }
 
     fun rescheduleAllForPet(
         context: Context,
         petId: Int,
         petName: String,
-        schedules: List<MealScheduleDto>
+        schedules: List<MealScheduleDto>,
+        targetUserId: Int? = null
     ) {
+        val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
+        val activeUserId = targetUserId ?: session.getUserId()
+
         schedules.forEach { schedule ->
-            if (schedule.isReminderEnabled == 1) {
-                scheduleMealReminder(context, schedule, petName, petId)
+            if (activeUserId > 0 && schedule.isReminderEnabled == 1) {
+                scheduleMealReminder(context, schedule, petName, petId, activeUserId)
             } else {
                 cancelMealReminder(context, petId, schedule.id)
             }

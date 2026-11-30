@@ -39,6 +39,22 @@ class MealReminderReceiver : BroadcastReceiver() {
             return
         }
 
+        // 1. Session & Account Ownership Validation
+        val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
+        if (!session.isLoggedIn()) {
+            Log.w(TAG, "Suppressed meal notification: User is logged out. Cancelling alarm (Schedule: $scheduleId, Pet: $petId).")
+            MealNotificationScheduler.cancelMealReminder(context, petId, scheduleId)
+            return
+        }
+
+        val currentUserId = session.getUserId()
+        val reminderUserId = intent.getIntExtra(MealNotificationScheduler.EXTRA_USER_ID, -1)
+        if (reminderUserId != -1 && reminderUserId != currentUserId) {
+            Log.w(TAG, "Suppressed meal notification: Schedule belongs to user $reminderUserId, but active user is $currentUserId. Cancelling alarm.")
+            MealNotificationScheduler.cancelMealReminder(context, petId, scheduleId)
+            return
+        }
+
         // Verify if reminder is still enabled in local store
         val cachedSchedules = FeedingScheduleStore.getSchedules(context, petId)
         val matchingSchedule = cachedSchedules.find { it.id == scheduleId }
@@ -102,7 +118,7 @@ class MealReminderReceiver : BroadcastReceiver() {
             Log.w(TAG, "POST_NOTIFICATIONS permission not granted; notification suppressed")
         }
 
-        // Re-arm for the next day
+        // Re-arm for the next day strictly for the authenticated user
         MealNotificationScheduler.scheduleNextDailyAlarm(
             context = context,
             scheduleId = scheduleId,
@@ -111,7 +127,8 @@ class MealReminderReceiver : BroadcastReceiver() {
             mealName = mealName,
             foodName = foodName,
             foodQuantity = foodQuantity,
-            scheduledTime = scheduledTime
+            scheduledTime = scheduledTime,
+            userId = currentUserId
         )
     }
 }

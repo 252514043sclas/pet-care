@@ -12,7 +12,9 @@ object GroomingCacheStore {
     private val gson = Gson()
 
     private fun getPrefs(context: Context): SharedPreferences {
-        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val userId = com.kavya.petcare.data.session.SessionManager.getInstance(context).getUserId()
+        val name = if (userId > 0) "${PREF_NAME}_u$userId" else PREF_NAME
+        return context.getSharedPreferences(name, Context.MODE_PRIVATE)
     }
 
     fun saveReminders(context: Context, reminders: List<GroomingReminderDto>) {
@@ -54,6 +56,10 @@ object GroomingCacheStore {
     }
 
     fun clearAll(context: Context) {
-        getPrefs(context).edit().clear().apply()
+        val userId = com.kavya.petcare.data.session.SessionManager.getInstance(context).getUserId()
+        if (userId > 0) {
+            context.getSharedPreferences("${PREF_NAME}_u$userId", Context.MODE_PRIVATE).edit().clear().apply()
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().clear().apply()
     }
 }

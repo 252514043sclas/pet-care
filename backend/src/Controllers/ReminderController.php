@@ -47,7 +47,14 @@ class ReminderController {
         }
 
         $pdo = Database::getConnection();
-        $petId = !empty($input['pet_id']) ? (int)$input['pet_id'] : $this->getActivePetId($pdo, (int)$currentUser['id']);
+        if (!empty($input['pet_id'])) {
+            $stmt = $pdo->prepare('SELECT id FROM pets WHERE id = :id AND user_id = :user_id LIMIT 1');
+            $stmt->execute([':id' => (int)$input['pet_id'], ':user_id' => $currentUser['id']]);
+            $petRow = $stmt->fetch(PDO::FETCH_ASSOC);
+            $petId = $petRow ? (int)$petRow['id'] : null;
+        } else {
+            $petId = $this->getActivePetId($pdo, (int)$currentUser['id']);
+        }
 
         if (!$petId) {
             Response::error('No pet profile found.', 400);
@@ -108,6 +115,18 @@ class ReminderController {
         }
 
         Response::success($tasks);
+    }
+
+    public function destroy(array $currentUser, int $id): void {
+        $pdo = Database::getConnection();
+        $stmt = $pdo->prepare('DELETE FROM care_reminders WHERE id = :id AND user_id = :user_id');
+        $stmt->execute([':id' => $id, ':user_id' => $currentUser['id']]);
+
+        if ($stmt->rowCount() === 0) {
+            Response::notFound('Reminder not found or unauthorized');
+        }
+
+        Response::success(['id' => $id], 'Reminder deleted successfully');
     }
 
     public function guides(): void {
