@@ -29,8 +29,13 @@ class ReminderController {
 
         $reminders = [];
         if ($petId) {
-            $stmt = $pdo->prepare('SELECT * FROM care_reminders WHERE user_id = :user_id AND pet_id = :pet_id ORDER BY is_completed ASC, id DESC');
-            $stmt->execute([':user_id' => $currentUser['id'], ':pet_id' => $petId]);
+            $stmt = $pdo->prepare(
+                'SELECT cr.* FROM care_reminders cr
+                 INNER JOIN pets p ON cr.pet_id = p.id AND p.user_id = :pet_user_id
+                 WHERE cr.user_id = :user_id AND cr.pet_id = :pet_id
+                 ORDER BY cr.is_completed ASC, cr.id DESC'
+            );
+            $stmt->execute([':user_id' => $currentUser['id'], ':pet_user_id' => $currentUser['id'], ':pet_id' => $petId]);
             $reminders = $stmt->fetchAll(PDO::FETCH_ASSOC);
         }
 
@@ -97,8 +102,8 @@ class ReminderController {
         }
 
         $newStatus = $reminder['is_completed'] ? 0 : 1;
-        $upd = $pdo->prepare('UPDATE care_reminders SET is_completed = :status, updated_at = NOW() WHERE id = :id');
-        $upd->execute([':status' => $newStatus, ':id' => $id]);
+        $upd = $pdo->prepare('UPDATE care_reminders SET is_completed = :status, updated_at = NOW() WHERE id = :id AND user_id = :user_id');
+        $upd->execute([':status' => $newStatus, ':id' => $id, ':user_id' => $currentUser['id']]);
 
         Response::success(['id' => $id, 'is_completed' => (bool)$newStatus], 'Status updated');
     }
@@ -109,8 +114,14 @@ class ReminderController {
 
         $tasks = [];
         if ($petId) {
-            $stmt = $pdo->prepare('SELECT id, reminder_time as date_time, title as task, is_completed FROM care_reminders WHERE user_id = :user_id AND pet_id = :pet_id ORDER BY id ASC');
-            $stmt->execute([':user_id' => $currentUser['id'], ':pet_id' => $petId]);
+            $stmt = $pdo->prepare(
+                'SELECT cr.id, cr.reminder_time as date_time, cr.title as task, cr.is_completed
+                 FROM care_reminders cr
+                 INNER JOIN pets p ON cr.pet_id = p.id AND p.user_id = :pet_user_id
+                 WHERE cr.user_id = :user_id AND cr.pet_id = :pet_id
+                 ORDER BY cr.id ASC'
+            );
+            $stmt->execute([':user_id' => $currentUser['id'], ':pet_user_id' => $currentUser['id'], ':pet_id' => $petId]);
             $tasks = $stmt->fetchAll(PDO::FETCH_ASSOC);
         }
 

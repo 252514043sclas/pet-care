@@ -33,6 +33,7 @@ use App\Controllers\DietController;
 use App\Controllers\HealthController;
 use App\Controllers\PetHealthController;
 use App\Controllers\ReminderController;
+use App\Controllers\ReminderNotificationController;
 use App\Controllers\GroomingController;
 use App\Controllers\PreferenceController;
 use App\Controllers\SupportController;
@@ -331,6 +332,98 @@ try {
 
     if ($requestMethod === 'DELETE' && preg_match('#^/api/grooming/reminders/(\d+)$#', $uri, $matches)) {
         (new GroomingController())->destroy($user, (int)$matches[1]);
+    }
+
+    // Dynamic Category Notification Reminders (Vaccination, Medication, Appointments)
+    if ($requestMethod === 'GET' && $uri === '/api/reminders/eligible/vaccinations') {
+        (new ReminderNotificationController())->eligibleVaccinations($user);
+    }
+
+    if ($requestMethod === 'GET' && $uri === '/api/reminders/eligible/medications') {
+        (new ReminderNotificationController())->eligibleMedications($user);
+    }
+
+    if ($requestMethod === 'GET' && $uri === '/api/reminders/eligible/appointments') {
+        (new ReminderNotificationController())->eligibleAppointments($user);
+    }
+
+    if ($requestMethod === 'GET' && $uri === '/api/reminders/eligible/all') {
+        (new ReminderNotificationController())->eligibleAll($user);
+    }
+
+    // Multi-Pet Vaccination Reminders CRUD
+    if ($requestMethod === 'GET' && $uri === '/api/vaccinations') {
+        (new ReminderNotificationController())->listVaccinations($user);
+    }
+
+    if ($requestMethod === 'POST' && $uri === '/api/vaccinations') {
+        (new ReminderNotificationController())->storeVaccinationReminder($user, $input);
+    }
+
+    if (($requestMethod === 'PUT' || $requestMethod === 'PATCH' || $requestMethod === 'POST') && preg_match('#^/api/vaccinations/(\d+)$#', $uri, $matches)) {
+        (new ReminderNotificationController())->updateVaccinationReminder($user, (int)$matches[1], $input);
+    }
+
+    if ($requestMethod === 'DELETE' && preg_match('#^/api/vaccinations/(\d+)$#', $uri, $matches)) {
+        (new ReminderNotificationController())->deleteVaccinationReminder($user, (int)$matches[1]);
+    }
+
+    // Pet Medication Schedules CRUD
+    if ($requestMethod === 'GET' && $uri === '/api/medications') {
+        (new ReminderNotificationController())->listAllMedications($user);
+    }
+
+    if (($requestMethod === 'PUT' || $requestMethod === 'PATCH') && preg_match('#^/api/medications/(\d+)$#', $uri, $matches)) {
+        (new ReminderNotificationController())->updateMedication($user, 0, (int)$matches[1], $input);
+    }
+
+    if (($requestMethod === 'PATCH' || $requestMethod === 'PUT' || $requestMethod === 'POST') && preg_match('#^/api/medications/(\d+)/status$#', $uri, $matches)) {
+        (new ReminderNotificationController())->updateMedicationStatus($user, (int)$matches[1], $input);
+    }
+
+    if ($requestMethod === 'DELETE' && preg_match('#^/api/medications/(\d+)$#', $uri, $matches)) {
+        (new ReminderNotificationController())->deleteMedication($user, 0, (int)$matches[1]);
+    }
+
+    if ($requestMethod === 'GET' && preg_match('#^/api/pets/(\d+)/medications$#', $uri, $matches)) {
+        (new ReminderNotificationController())->listMedications($user, (int)$matches[1]);
+    }
+
+    if ($requestMethod === 'POST' && preg_match('#^/api/pets/(\d+)/medications$#', $uri, $matches)) {
+        (new ReminderNotificationController())->storeMedication($user, (int)$matches[1], $input);
+    }
+
+    if (($requestMethod === 'PUT' || $requestMethod === 'PATCH') && preg_match('#^/api/pets/(\d+)/medications/(\d+)$#', $uri, $matches)) {
+        (new ReminderNotificationController())->updateMedication($user, (int)$matches[1], (int)$matches[2], $input);
+    }
+
+    if (($requestMethod === 'PATCH' || $requestMethod === 'PUT' || $requestMethod === 'POST') && preg_match('#^/api/pets/(\d+)/medications/(\d+)/status$#', $uri, $matches)) {
+        (new ReminderNotificationController())->updateMedicationStatus($user, (int)$matches[2], $input);
+    }
+
+    if ($requestMethod === 'DELETE' && preg_match('#^/api/pets/(\d+)/medications/(\d+)$#', $uri, $matches)) {
+        (new ReminderNotificationController())->deleteMedication($user, (int)$matches[1], (int)$matches[2]);
+    }
+
+    // Veterinary Appointments CRUD
+    if ($requestMethod === 'GET' && $uri === '/api/appointments') {
+        (new ReminderNotificationController())->listAppointments($user);
+    }
+
+    if ($requestMethod === 'POST' && $uri === '/api/appointments') {
+        (new ReminderNotificationController())->storeAppointment($user, $input);
+    }
+
+    if (($requestMethod === 'PUT' || $requestMethod === 'PATCH') && preg_match('#^/api/appointments/(\d+)$#', $uri, $matches)) {
+        (new ReminderNotificationController())->updateAppointment($user, (int)$matches[1], $input);
+    }
+
+    if (($requestMethod === 'PATCH' || $requestMethod === 'PUT' || $requestMethod === 'POST') && preg_match('#^/api/appointments/(\d+)/status$#', $uri, $matches)) {
+        (new ReminderNotificationController())->updateAppointmentStatus($user, (int)$matches[1], $input);
+    }
+
+    if ($requestMethod === 'DELETE' && preg_match('#^/api/appointments/(\d+)$#', $uri, $matches)) {
+        (new ReminderNotificationController())->deleteAppointment($user, (int)$matches[1]);
     }
 
     // ------------------------------------------------------------------------

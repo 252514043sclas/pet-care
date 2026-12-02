@@ -320,6 +320,119 @@ interface PetCareApiService {
         @Body request: UpdatePreferencesRequest
     ): Response<ApiResponse<PreferencesDto>>
 
+    // Dynamic Category Reminder Notifications (Vaccination, Medication, Appointments)
+    @GET("reminders/eligible/vaccinations")
+    suspend fun getEligibleVaccinations(
+        @Query("pet_id") petId: Int? = null
+    ): Response<ApiResponse<EligibleCategoryResponse<EligibleVaccinationDto>>>
+
+    @GET("reminders/eligible/medications")
+    suspend fun getEligibleMedications(
+        @Query("pet_id") petId: Int? = null
+    ): Response<ApiResponse<EligibleCategoryResponse<EligibleMedicationDto>>>
+
+    @GET("reminders/eligible/appointments")
+    suspend fun getEligibleAppointments(
+        @Query("pet_id") petId: Int? = null
+    ): Response<ApiResponse<EligibleCategoryResponse<EligibleAppointmentDto>>>
+
+    @GET("reminders/eligible/all")
+    suspend fun getAllEligibleReminders(): Response<ApiResponse<AllEligibleRemindersDto>>
+
+    @GET("vaccinations")
+    suspend fun getAllVaccinations(
+        @Query("pet_id") petId: Int? = null
+    ): Response<ApiResponse<List<EligibleVaccinationDto>>>
+
+    @POST("vaccinations")
+    suspend fun createVaccinationReminder(
+        @Body request: CreateVaccinationRequest
+    ): Response<ApiResponse<Map<String, Any>>>
+
+    @PUT("vaccinations/{id}")
+    suspend fun updateVaccinationReminder(
+        @Path("id") vaccineId: Int,
+        @Body request: CreateVaccinationRequest
+    ): Response<ApiResponse<Map<String, Any>>>
+
+    @DELETE("vaccinations/{id}")
+    suspend fun deleteVaccinationReminder(
+        @Path("id") vaccineId: Int
+    ): Response<ApiResponse<Map<String, Any>>>
+
+    @GET("medications")
+    suspend fun getAllMedications(
+        @Query("pet_id") petId: Int? = null
+    ): Response<ApiResponse<List<EligibleMedicationDto>>>
+
+    @PUT("medications/{id}")
+    suspend fun updateMedicationById(
+        @Path("id") medId: Int,
+        @Body request: CreateMedicationRequest
+    ): Response<ApiResponse<EligibleMedicationDto>>
+
+    @PATCH("medications/{id}/status")
+    suspend fun updateMedicationStatus(
+        @Path("id") medId: Int,
+        @Body request: UpdateMedicationStatusRequest
+    ): Response<ApiResponse<EligibleMedicationDto>>
+
+    @DELETE("medications/{id}")
+    suspend fun deleteMedicationById(
+        @Path("id") medId: Int
+    ): Response<ApiResponse<Map<String, Any>>>
+
+    @GET("pets/{id}/medications")
+    suspend fun getPetMedications(
+        @Path("id") petId: Int
+    ): Response<ApiResponse<List<EligibleMedicationDto>>>
+
+    @POST("pets/{id}/medications")
+    suspend fun createPetMedication(
+        @Path("id") petId: Int,
+        @Body request: CreateMedicationRequest
+    ): Response<ApiResponse<EligibleMedicationDto>>
+
+    @PUT("pets/{id}/medications/{medId}")
+    suspend fun updatePetMedication(
+        @Path("id") petId: Int,
+        @Path("medId") medId: Int,
+        @Body request: CreateMedicationRequest
+    ): Response<ApiResponse<EligibleMedicationDto>>
+
+    @DELETE("pets/{id}/medications/{medId}")
+    suspend fun deletePetMedication(
+        @Path("id") petId: Int,
+        @Path("medId") medId: Int
+    ): Response<ApiResponse<Map<String, Any>>>
+
+    @GET("appointments")
+    suspend fun getAppointments(
+        @Query("pet_id") petId: Int? = null
+    ): Response<ApiResponse<List<EligibleAppointmentDto>>>
+
+    @POST("appointments")
+    suspend fun createAppointment(
+        @Body request: CreateAppointmentRequest
+    ): Response<ApiResponse<EligibleAppointmentDto>>
+
+    @PUT("appointments/{id}")
+    suspend fun updateAppointment(
+        @Path("id") id: Int,
+        @Body request: CreateAppointmentRequest
+    ): Response<ApiResponse<EligibleAppointmentDto>>
+
+    @PATCH("appointments/{id}/status")
+    suspend fun updateAppointmentStatus(
+        @Path("id") id: Int,
+        @Body request: UpdateAppointmentStatusRequest
+    ): Response<ApiResponse<EligibleAppointmentDto>>
+
+    @DELETE("appointments/{id}")
+    suspend fun deleteAppointment(
+        @Path("id") id: Int
+    ): Response<ApiResponse<Map<String, Any>>>
+
     @POST("support/report")
     suspend fun submitSupportReport(
         @Body request: SupportReportRequest

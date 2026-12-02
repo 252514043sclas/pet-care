@@ -80,17 +80,17 @@ fun AddReminderScreen(
     var reminderDate by remember { mutableStateOf("") }
     var reminderTime by remember { mutableStateOf("") }
     var selectedPetId by remember {
-        mutableStateOf(activePet.id.toIntOrNull()?.takeIf { it > 0 } ?: 1)
+        mutableStateOf(activePet.id.toIntOrNull()?.takeIf { it > 0 } ?: -1)
     }
     var notificationsEnabled by remember { mutableStateOf(true) }
     var isSubmitting by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
-    // Sync selected pet id if activePet changes initially
-    LaunchedEffect(activePet) {
-        val activeId = activePet.id.toIntOrNull()
-        if (activeId != null && activeId > 0 && selectedPetId == 1 && allPets.any { it.id == activeId }) {
-            selectedPetId = activeId
+    // Sync selected pet id if activePet or allPets changes initially
+    LaunchedEffect(activePet, allPets) {
+        val activeId = activePet.id.toIntOrNull()?.takeIf { it > 0 }
+        if (selectedPetId <= 0) {
+            selectedPetId = activeId ?: allPets.firstOrNull()?.id ?: -1
         }
     }
 

@@ -58,20 +58,26 @@ class DashboardController {
             }
 
             // 3b. Fetch daily calorie target from meal schedules for this pet
-            $targetStmt = $pdo->prepare('SELECT COALESCE(SUM(calories), 0) as target_total FROM meal_schedules WHERE pet_id = :pet_id');
-            $targetStmt->execute([':pet_id' => $petId]);
+            $targetStmt = $pdo->prepare(
+                'SELECT COALESCE(SUM(m.calories), 0) as target_total
+                 FROM meal_schedules m
+                 INNER JOIN pets p ON m.pet_id = p.id
+                 WHERE m.pet_id = :pet_id AND p.user_id = :user_id'
+            );
+            $targetStmt->execute([':pet_id' => $petId, ':user_id' => $currentUser['id']]);
             $targetRow = $targetStmt->fetch(PDO::FETCH_ASSOC);
             $targetCalories = (int)($targetRow['target_total'] ?? 0);
 
             // 4. Construct unified Today's Schedule for the Home Tab
             // Include top 2-3 reminders or meal schedules
             $schedStmt = $pdo->prepare(
-                'SELECT meal_name AS title, scheduled_time AS time, "meal" AS type 
-                 FROM meal_schedules 
-                 WHERE pet_id = :pet_id 
+                'SELECT m.meal_name AS title, m.scheduled_time AS time, "meal" AS type
+                 FROM meal_schedules m
+                 INNER JOIN pets p ON m.pet_id = p.id
+                 WHERE m.pet_id = :pet_id AND p.user_id = :user_id
                  LIMIT 2'
             );
-            $schedStmt->execute([':pet_id' => $petId]);
+            $schedStmt->execute([':pet_id' => $petId, ':user_id' => $currentUser['id']]);
             $mealScheds = $schedStmt->fetchAll(PDO::FETCH_ASSOC);
 
             foreach ($mealScheds as $m) {

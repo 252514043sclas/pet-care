@@ -60,7 +60,7 @@ object MealNotificationScheduler {
 
     fun getRequestCode(petId: Int, scheduleId: Int): Int {
         val safePetId = if (petId > 0) petId else 1
-        return (safePetId * 1000) + scheduleId
+        return 1000000 + (safePetId * 1000) + scheduleId
     }
 
     /**
@@ -114,10 +114,17 @@ object MealNotificationScheduler {
         targetUserId: Int? = null
     ) {
         val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
-        val userId = targetUserId ?: session.getUserId()
+        val activeUserId = session.getUserId()
+        val userId = targetUserId ?: activeUserId
 
-        if (userId <= 0 || !session.isLoggedIn()) {
-            Log.w(TAG, "Cannot schedule meal reminder: No authenticated user session (schedule ID: ${schedule.id})")
+        if (!session.isLoggedIn() || activeUserId <= 0 || userId <= 0 || userId != activeUserId) {
+            Log.w(TAG, "Cannot schedule meal reminder: Session invalid or user mismatch (target: $userId, active: $activeUserId)")
+            cancelMealReminder(context, petId, schedule.id)
+            return
+        }
+
+        if (petId <= 0 || !session.isPetOwnedByCurrentUser(petId)) {
+            Log.w(TAG, "Cannot schedule meal reminder ${schedule.id}: pet $petId not owned by user $activeUserId")
             cancelMealReminder(context, petId, schedule.id)
             return
         }
@@ -192,8 +199,8 @@ object MealNotificationScheduler {
         userId: Int
     ) {
         val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
-        if (!session.isLoggedIn() || session.getUserId() != userId || userId <= 0) {
-            Log.w(TAG, "Skipping daily re-arm: user session inactive or mismatch (expected: $userId, active: ${session.getUserId()})")
+        if (!session.isLoggedIn() || session.getUserId() != userId || userId <= 0 || petId <= 0 || !session.isPetOwnedByCurrentUser(petId)) {
+            Log.w(TAG, "Skipping daily re-arm: user/pet ownership validation failed (expected user: $userId, active: ${session.getUserId()}, pet: $petId)")
             return
         }
 
@@ -264,6 +271,27 @@ object MealNotificationScheduler {
         untrackScheduledKey(context, petId, scheduleId)
     }
 
+    fun cancelAllForPet(context: Context, petId: Int) {
+        if (petId <= 0) return
+        try {
+            val prefs = context.getSharedPreferences(PREF_SCHEDULED_ALARMS, Context.MODE_PRIVATE)
+            val tracked = prefs.getStringSet(KEY_MEAL_KEYS, emptySet())?.toSet() ?: emptySet()
+            tracked.forEach { key ->
+                val parts = key.split(":")
+                if (parts.size == 2 && parts[0].toIntOrNull() == petId) {
+                    val sId = parts[1].toIntOrNull() ?: 1
+                    cancelMealReminder(context, petId, sId)
+                }
+            }
+            FeedingScheduleStore.getSchedules(context, petId).forEach { s ->
+                cancelMealReminder(context, petId, s.id)
+            }
+            FeedingScheduleStore.clearPet(context, petId)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error cancelling meal alarms for pet $petId: ${e.message}")
+        }
+    }
+
     fun cancelAll(context: Context) {
         try {
             val prefs = context.getSharedPreferences(PREF_SCHEDULED_ALARMS, Context.MODE_PRIVATE)
@@ -299,11 +327,17 @@ object MealNotificationScheduler {
         targetUserId: Int? = null
     ) {
         val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
-        val activeUserId = targetUserId ?: session.getUserId()
+        val sessionUserId = session.getUserId()
+        val activeUserId = targetUserId ?: sessionUserId
+
+        if (!session.isLoggedIn() || sessionUserId <= 0 || activeUserId != sessionUserId || petId <= 0 || !session.isPetOwnedByCurrentUser(petId)) {
+            Log.w(TAG, "rescheduleAllForPet aborted: ownership validation failed (pet: $petId, user: $activeUserId, session: $sessionUserId)")
+            return
+        }
 
         schedules.forEach { schedule ->
-            if (activeUserId > 0 && schedule.isReminderEnabled == 1) {
-                scheduleMealReminder(context, schedule, petName, petId, activeUserId)
+            if (schedule.isReminderEnabled == 1) {
+                scheduleMealReminder(context, schedule, petName, petId, sessionUserId)
             } else {
                 cancelMealReminder(context, petId, schedule.id)
             }

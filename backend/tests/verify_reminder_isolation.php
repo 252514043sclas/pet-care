@@ -227,7 +227,60 @@ if (count($afterDelA['body']['data']) !== 2) {
 }
 echo "PASSED (Reminder deleted, 2 remaining for User A)\n";
 
+// 13. Cross-account pet_id spoofing protection (Grooming + Care + Diet)
+echo "[TEST 13] Verify Pet Ownership Protection: User B cannot create reminders/meals on Pet A... ";
+$spoofGrooming = postJson("$baseUrl/grooming/reminders", [
+    'pet_id' => $petIdA,
+    'activity' => 'Spoofed Bath',
+    'reminder_date' => '2026-12-20',
+    'reminder_time' => '09:00 AM',
+], $tokenB);
+if ($spoofGrooming['code'] === 200 || $spoofGrooming['code'] === 201) {
+    die("FAILED: User B created grooming reminder on Pet A!\n");
+}
+$spoofCare = postJson("$baseUrl/reminders", [
+    'pet_id' => $petIdA,
+    'title' => 'Spoofed Care',
+    'reminder_time' => '09:00 AM',
+], $tokenB);
+if ($spoofCare['code'] === 200 || $spoofCare['code'] === 201) {
+    die("FAILED: User B created care reminder on Pet A!\n");
+}
+$spoofDiet = postJson("$baseUrl/diet/schedule", [
+    'pet_id' => $petIdA,
+    'meal_name' => 'Spoofed Meal',
+    'scheduled_time' => '08:00 AM',
+], $tokenB);
+if ($spoofDiet['code'] === 200 || $spoofDiet['code'] === 201) {
+    die("FAILED: User B created meal schedule on Pet A!\n");
+}
+echo "PASSED (All cross-account writes blocked)\n";
+
+// 14. Meal Schedule & Dashboard Isolation
+echo "[TEST 14] Verify Meal Schedule Isolation (User A creates meal, User B queries Pet A)... ";
+$mealA = postJson("$baseUrl/diet/schedule", [
+    'pet_id' => $petIdA,
+    'meal_name' => 'Breakfast',
+    'scheduled_time' => '08:00 AM',
+    'food_name' => 'Kibble',
+    'food_quantity' => '1 cup',
+    'calories' => 300,
+    'is_reminder_enabled' => 1,
+], $tokenA);
+if ($mealA['code'] !== 201 && $mealA['code'] !== 200) {
+    die("FAILED creating meal schedule for User A: " . json_encode($mealA) . "\n");
+}
+$spoofGetMeal = getJson("$baseUrl/diet/schedule?pet_id=$petIdA", $tokenB);
+if ($spoofGetMeal['code'] !== 200 || count($spoofGetMeal['body']['data']) !== 0) {
+    die("FAILED: User B retrieved meal schedules for Pet A: " . json_encode($spoofGetMeal) . "\n");
+}
+$listMealB = getJson("$baseUrl/diet/schedule", $tokenB);
+if ($listMealB['code'] !== 200 || count($listMealB['body']['data']) !== 0) {
+    die("FAILED: User B has unexpected meal schedules: " . json_encode($listMealB) . "\n");
+}
+echo "PASSED (Meal schedules strictly isolated)\n";
+
 // Cleanup test data
 $pdo->exec("DELETE FROM users WHERE email IN ('test_user_a@petcare.com', 'test_user_b@petcare.com')");
 
-echo "\n>>> ALL 12 BACKEND ISOLATION AND ACCESS CONTROL TESTS PASSED SUCCESSFULLY! <<<\n";
+echo "\n>>> ALL 14 BACKEND ISOLATION AND ACCESS CONTROL TESTS PASSED SUCCESSFULLY! <<<\n";

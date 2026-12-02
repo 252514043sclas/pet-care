@@ -45,6 +45,7 @@ class PetCareRepository(private val context: Context) {
             val response = api.login(LoginRequest(email = email.trim(), password = pass))
             if (response.isSuccessful && response.body()?.success == true) {
                 val authData = response.body()!!.data!!
+                com.kavya.petcare.notifications.AccountNotificationManager.cancelAllScheduledNotifications(context)
                 session.saveAuthSession(
                     token = authData.token,
                     userId = authData.user.id,
@@ -88,12 +89,14 @@ class PetCareRepository(private val context: Context) {
             val response = api.register(RegisterRequest(name = name.trim(), email = email.trim(), password = pass))
             if (response.isSuccessful && response.body()?.success == true) {
                 val authData = response.body()!!.data!!
+                com.kavya.petcare.notifications.AccountNotificationManager.cancelAllScheduledNotifications(context)
                 session.saveAuthSession(
                     token = authData.token,
                     userId = authData.user.id,
                     userName = authData.user.name,
                     email = authData.user.email
                 )
+                session.setOwnedPetIds(authData.user.id, emptySet())
                 session.clearActivePet()
                 Result.success(authData)
             } else {
@@ -143,6 +146,11 @@ class PetCareRepository(private val context: Context) {
                 }
 
                 val petsList = data?.get("pets") as? List<Map<String, Any?>>
+                val resolvedUserId = (userMap?.get("id") as? Number)?.toInt() ?: session.getUserId()
+                if (petsList != null && resolvedUserId > 0) {
+                    val ownedIds = petsList.mapNotNull { (it["id"] as? Number)?.toInt() }.toSet()
+                    session.setOwnedPetIds(resolvedUserId, ownedIds)
+                }
                 if (!petsList.isNullOrEmpty()) {
                     val activePetMap = petsList.find { (it["is_active"] as? Number)?.toInt() == 1 }
                         ?: petsList.find { (it["id"] as? Number)?.toInt() == session.getActivePetId() }
@@ -179,6 +187,7 @@ class PetCareRepository(private val context: Context) {
                 }
                 true
             } else if (response.code() == 401) {
+                com.kavya.petcare.notifications.AccountNotificationManager.cancelAllScheduledNotifications(context)
                 session.clearSession()
                 false
             } else {
@@ -191,11 +200,13 @@ class PetCareRepository(private val context: Context) {
     }
 
     suspend fun logout(): Result<Unit> = withContext(Dispatchers.IO) {
+        com.kavya.petcare.notifications.AccountNotificationManager.cancelAllScheduledNotifications(context)
         try {
             api.logout()
         } catch (_: Exception) {
             // Network/server errors during logout are non-blocking
         } finally {
+            com.kavya.petcare.notifications.AccountNotificationManager.cancelAllScheduledNotifications(context)
             session.clearSession()
         }
         Result.success(Unit)
@@ -243,7 +254,12 @@ class PetCareRepository(private val context: Context) {
         try {
             val response = api.getPets()
             if (response.isSuccessful && response.body()?.success == true) {
-                Result.success(response.body()!!.data ?: emptyList())
+                val pets = response.body()!!.data ?: emptyList()
+                val uid = session.getUserId()
+                if (uid > 0 && session.isLoggedIn()) {
+                    session.setOwnedPetIds(uid, pets.map { it.id }.toSet())
+                }
+                Result.success(pets)
             } else {
                 Result.failure(Exception(response.body()?.message ?: "Failed to load pets"))
             }
@@ -276,6 +292,7 @@ class PetCareRepository(private val context: Context) {
             val response = api.createPet(req)
             if (response.isSuccessful && response.body()?.success == true) {
                 val pet = response.body()!!.data!!
+                session.addOwnedPetId(session.getUserId(), pet.id)
                 session.setActivePetId(pet.id)
                 session.saveActivePetDetails(
                     id = pet.id,
@@ -669,6 +686,10 @@ class PetCareRepository(private val context: Context) {
         try {
             val response = api.deletePet(id)
             if (response.isSuccessful) {
+                session.removeOwnedPetId(session.getUserId(), id)
+                com.kavya.petcare.notifications.MealNotificationScheduler.cancelAllForPet(context, id)
+                com.kavya.petcare.notifications.GroomingNotificationScheduler.cancelAllForPet(context, id)
+                com.kavya.petcare.notifications.CategoryReminderScheduler.cancelAllForPet(context, id)
                 Result.success(Unit)
             } else {
                 val errorMsg = parseErrorMessage(response, "Failed to delete pet")
@@ -760,7 +781,13 @@ class PetCareRepository(private val context: Context) {
         try {
             val response = api.getPreferences()
             if (response.isSuccessful && response.body()?.success == true) {
-                Result.success(response.body()!!.data!!)
+                val prefs = response.body()!!.data!!
+                session.saveNotificationPreferences(
+                    vaccination = prefs.notifVaccination,
+                    medication = prefs.notifMedication,
+                    appointments = prefs.notifAppointments
+                )
+                Result.success(prefs)
             } else {
                 Result.failure(Exception("Failed to load preferences"))
             }
@@ -773,11 +800,268 @@ class PetCareRepository(private val context: Context) {
         try {
             val response = api.updatePreferences(preferences)
             if (response.isSuccessful && response.body()?.success == true) {
-                Result.success(response.body()!!.data!!)
+                val prefs = response.body()!!.data!!
+                session.saveNotificationPreferences(
+                    vaccination = prefs.notifVaccination,
+                    medication = prefs.notifMedication,
+                    appointments = prefs.notifAppointments
+                )
+                Result.success(prefs)
             } else {
                 val errorMsg = parseErrorMessage(response, "Failed to update preferences")
                 Result.failure(Exception(errorMsg))
             }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    // ----------------------------------------------------
+    // Dynamic Category Reminder Notifications
+    // ----------------------------------------------------
+    suspend fun getEligibleVaccinations(petId: Int? = null): Result<EligibleCategoryResponse<EligibleVaccinationDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.getEligibleVaccinations(petId)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data ?: EligibleCategoryResponse())
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to load vaccination reminders")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun getEligibleMedications(petId: Int? = null): Result<EligibleCategoryResponse<EligibleMedicationDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.getEligibleMedications(petId)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data ?: EligibleCategoryResponse())
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to load medication reminders")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun getEligibleAppointments(petId: Int? = null): Result<EligibleCategoryResponse<EligibleAppointmentDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.getEligibleAppointments(petId)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data ?: EligibleCategoryResponse())
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to load appointment reminders")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun getAllEligibleReminders(): Result<AllEligibleRemindersDto> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.getAllEligibleReminders()
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data ?: AllEligibleRemindersDto())
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to load category reminders")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun getAllVaccinations(petId: Int? = null): Result<List<EligibleVaccinationDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.getAllVaccinations(petId)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data ?: emptyList())
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to load vaccination reminders")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun createVaccinationReminder(request: CreateVaccinationRequest): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.createVaccinationReminder(request)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to save vaccination reminder")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun updateVaccinationReminder(vaccineId: Int, request: CreateVaccinationRequest): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.updateVaccinationReminder(vaccineId, request)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to update vaccination reminder")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun deleteVaccinationReminder(vaccineId: Int): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.deleteVaccinationReminder(vaccineId)
+            if (response.isSuccessful) Result.success(Unit)
+            else Result.failure(Exception(parseErrorMessage(response, "Failed to delete vaccination reminder")))
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun getAllMedications(petId: Int? = null): Result<List<EligibleMedicationDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.getAllMedications(petId)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data ?: emptyList())
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to load medications")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun getPetMedications(petId: Int): Result<List<EligibleMedicationDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.getPetMedications(petId)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data ?: emptyList())
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to load medications")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun createPetMedication(petId: Int, request: CreateMedicationRequest): Result<EligibleMedicationDto> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.createPetMedication(petId, request)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data!!)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to save medication schedule")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun updateMedication(medId: Int, request: CreateMedicationRequest): Result<EligibleMedicationDto> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.updateMedicationById(medId, request)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data!!)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to update medication schedule")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun updateMedicationStatus(medId: Int, status: String): Result<EligibleMedicationDto> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.updateMedicationStatus(medId, UpdateMedicationStatusRequest(status = status))
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data!!)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to update medication status")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun deleteMedicationById(medId: Int): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.deleteMedicationById(medId)
+            if (response.isSuccessful) Result.success(Unit)
+            else Result.failure(Exception(parseErrorMessage(response, "Failed to delete medication")))
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun deletePetMedication(petId: Int, medId: Int): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.deletePetMedication(petId, medId)
+            if (response.isSuccessful) Result.success(Unit)
+            else Result.failure(Exception(parseErrorMessage(response, "Failed to delete medication")))
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun getAppointments(petId: Int? = null): Result<List<EligibleAppointmentDto>> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.getAppointments(petId)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data ?: emptyList())
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to load appointments")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun createAppointment(request: CreateAppointmentRequest): Result<EligibleAppointmentDto> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.createAppointment(request)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data!!)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to create appointment")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun updateAppointment(id: Int, request: CreateAppointmentRequest): Result<EligibleAppointmentDto> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.updateAppointment(id, request)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data!!)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to update appointment")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun updateAppointmentStatus(id: Int, status: String): Result<EligibleAppointmentDto> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.updateAppointmentStatus(id, UpdateAppointmentStatusRequest(status = status))
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data!!)
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to update appointment status")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun deleteAppointment(id: Int): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.deleteAppointment(id)
+            if (response.isSuccessful) Result.success(Unit)
+            else Result.failure(Exception(parseErrorMessage(response, "Failed to delete appointment")))
         } catch (e: Exception) {
             Result.failure(Exception(formatNetworkError(e)))
         }

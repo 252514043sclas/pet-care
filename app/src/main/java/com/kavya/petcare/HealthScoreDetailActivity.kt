@@ -1,6 +1,7 @@
 package com.kavya.petcare
 
 import android.app.DatePickerDialog
+import android.app.TimePickerDialog
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -558,8 +559,28 @@ private fun AddEditHealthRecordDialog(
         mutableStateOf(initialRecord?.recordedDate ?: SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Calendar.getInstance().time))
     }
     var vetName by remember { mutableStateOf(initialRecord?.vetName ?: "") }
+    var dosage by remember { mutableStateOf("1 tablet") }
+    var medScheduledTime by remember { mutableStateOf("09:00 AM") }
+    var medFrequency by remember { mutableStateOf("Daily") }
 
     val cal = Calendar.getInstance()
+    val medTimePicker = remember {
+        TimePickerDialog(
+            context,
+            { _, hourOfDay, minute ->
+                val amPm = if (hourOfDay >= 12) "PM" else "AM"
+                val hour12 = when {
+                    hourOfDay == 0 -> 12
+                    hourOfDay > 12 -> hourOfDay - 12
+                    else -> hourOfDay
+                }
+                medScheduledTime = String.format(Locale.US, "%d:%02d %s", hour12, minute, amPm)
+            },
+            9,
+            0,
+            false
+        )
+    }
     val datePicker = remember {
         DatePickerDialog(
             context,
@@ -683,6 +704,49 @@ private fun AddEditHealthRecordDialog(
                     leadingIcon = Icons.Default.LocalHospital
                 )
 
+                if (selectedType == "Medication") {
+                    PetTextField(
+                        value = dosage,
+                        onValueChange = { dosage = it },
+                        label = "Medication Dosage",
+                        placeholder = "e.g., 1 tablet, 5 ml",
+                        leadingIcon = Icons.Default.Medication
+                    )
+
+                    Text("Daily Reminder Time", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = TextPrimary)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = SoftBackground,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { medTimePicker.show() }
+                            .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(text = "$medScheduledTime ($medFrequency)", color = TextPrimary, fontWeight = FontWeight.Medium)
+                            Icon(Icons.Default.Schedule, contentDescription = null, tint = EmeraldPrimary, modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("Daily", "Once").forEach { freq ->
+                            FilterChip(
+                                selected = medFrequency == freq,
+                                onClick = { medFrequency = freq },
+                                label = { Text(freq) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = EmeraldPrimary,
+                                    selectedLabelColor = WarmPearl
+                                )
+                            )
+                        }
+                    }
+                }
+
                 Spacer(Modifier.height(4.dp))
 
                 Row(
@@ -708,7 +772,10 @@ private fun AddEditHealthRecordDialog(
                                         severity = severity,
                                         recordedDate = recordedDate.trim(),
                                         vetName = vetName.trim().ifEmpty { null },
-                                        notes = null
+                                        notes = null,
+                                        dosage = if (selectedType == "Medication") dosage.trim().ifEmpty { "1 dose" } else null,
+                                        scheduledTime = if (selectedType == "Medication") medScheduledTime else null,
+                                        frequency = if (selectedType == "Medication") medFrequency else null
                                     )
                                 )
                             } else {

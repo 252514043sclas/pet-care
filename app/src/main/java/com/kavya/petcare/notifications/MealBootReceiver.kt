@@ -28,6 +28,7 @@ class MealBootReceiver : BroadcastReceiver() {
                 Log.d(TAG, "Device rebooted, but no user is currently logged in. Cancelling any residual alarms.")
                 MealNotificationScheduler.cancelAll(context)
                 GroomingNotificationScheduler.cancelAll(context)
+                CategoryReminderScheduler.cancelAll(context)
                 return
             }
 
@@ -36,6 +37,7 @@ class MealBootReceiver : BroadcastReceiver() {
                 Log.w(TAG, "Invalid user ID on boot. Cancelling any residual alarms.")
                 MealNotificationScheduler.cancelAll(context)
                 GroomingNotificationScheduler.cancelAll(context)
+                CategoryReminderScheduler.cancelAll(context)
                 return
             }
 
@@ -43,6 +45,11 @@ class MealBootReceiver : BroadcastReceiver() {
             Log.d(TAG, "Restoring feeding schedule alarms for user $currentUserId, pets: $petIds")
 
             petIds.forEach { petId ->
+                if (!session.isPetOwnedByCurrentUser(petId)) {
+                    Log.w(TAG, "BootReceiver skipping unowned pet $petId for user $currentUserId")
+                    MealNotificationScheduler.cancelAllForPet(context, petId)
+                    return@forEach
+                }
                 val schedules = FeedingScheduleStore.getSchedules(context, petId)
                 val petName = FeedingScheduleStore.getPetName(context, petId)
 
@@ -58,11 +65,44 @@ class MealBootReceiver : BroadcastReceiver() {
                 }
             }
 
-            // Restore grooming calendar reminders strictly for this authenticated user
-            val groomingReminders = com.kavya.petcare.data.local.GroomingCacheStore.getReminders(context)
-            if (groomingReminders.isNotEmpty()) {
-                Log.d(TAG, "Restoring ${groomingReminders.size} grooming reminders for user $currentUserId")
-                GroomingNotificationScheduler.rescheduleAll(context, groomingReminders, currentUserId)
+            // Restore grooming calendar reminders strictly for this authenticated user & owned pets
+            if (session.isAppointmentNotifEnabled()) {
+                val groomingReminders = com.kavya.petcare.data.local.GroomingCacheStore.getReminders(context)
+                    .filter { (it.userId <= 0 || it.userId == currentUserId) && session.isPetOwnedByCurrentUser(it.petId) }
+                if (groomingReminders.isNotEmpty()) {
+                    Log.d(TAG, "Restoring ${groomingReminders.size} grooming reminders for user $currentUserId")
+                    GroomingNotificationScheduler.rescheduleAll(context, groomingReminders, currentUserId)
+                }
+            } else {
+                GroomingNotificationScheduler.cancelAll(context)
+            }
+
+            // Restore enabled category reminders (Vaccination, Medication, Appointments)
+            if (session.isVaccinationNotifEnabled()) {
+                val cachedVax = CategoryReminderCacheStore.getVaccinations(context)
+                if (cachedVax.isNotEmpty()) {
+                    CategoryReminderScheduler.rescheduleVaccinations(context, cachedVax, currentUserId)
+                }
+            } else {
+                CategoryReminderScheduler.cancelCategory(context, CategoryReminderScheduler.CAT_VACCINATION)
+            }
+
+            if (session.isMedicationNotifEnabled()) {
+                val cachedMeds = CategoryReminderCacheStore.getMedications(context)
+                if (cachedMeds.isNotEmpty()) {
+                    CategoryReminderScheduler.rescheduleMedications(context, cachedMeds, currentUserId)
+                }
+            } else {
+                CategoryReminderScheduler.cancelCategory(context, CategoryReminderScheduler.CAT_MEDICATION)
+            }
+
+            if (session.isAppointmentNotifEnabled()) {
+                val cachedAppts = CategoryReminderCacheStore.getAppointments(context)
+                if (cachedAppts.isNotEmpty()) {
+                    CategoryReminderScheduler.rescheduleAppointments(context, cachedAppts, currentUserId)
+                }
+            } else {
+                CategoryReminderScheduler.cancelCategory(context, CategoryReminderScheduler.CAT_APPOINTMENTS)
             }
         }
     }

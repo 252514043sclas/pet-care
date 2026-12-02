@@ -55,11 +55,11 @@ class GroomingController {
                 r.created_at,
                 r.updated_at
             FROM grooming_reminders r
-            LEFT JOIN pets p ON r.pet_id = p.id
+            INNER JOIN pets p ON r.pet_id = p.id AND p.user_id = :pet_user_id
             WHERE r.user_id = :user_id
         ';
 
-        $params = [':user_id' => $userId];
+        $params = [':user_id' => $userId, ':pet_user_id' => $userId];
 
         if ($petIdParam !== null && $petIdParam > 0) {
             $query .= ' AND r.pet_id = :pet_id';
@@ -112,11 +112,11 @@ class GroomingController {
                 r.created_at,
                 r.updated_at
             FROM grooming_reminders r
-            LEFT JOIN pets p ON r.pet_id = p.id
+            INNER JOIN pets p ON r.pet_id = p.id AND p.user_id = :pet_user_id
             WHERE r.id = :id AND r.user_id = :user_id
             LIMIT 1
         ');
-        $stmt->execute([':id' => $id, ':user_id' => $userId]);
+        $stmt->execute([':id' => $id, ':user_id' => $userId, ':pet_user_id' => $userId]);
         $reminder = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if (!$reminder) {
@@ -158,7 +158,7 @@ class GroomingController {
         $reminderDate = trim((string)$input['reminder_date']);
         $reminderTime = trim((string)$input['reminder_time']);
         $notificationEnabled = isset($input['notification_enabled']) ? ($input['notification_enabled'] ? 1 : 0) : 1;
-        $status = !empty($input['status']) && in_array(ucfirst(trim((string)$input['status'])), ['Scheduled', 'Completed'], true)
+        $status = !empty($input['status']) && in_array(ucfirst(trim((string)$input['status'])), ['Scheduled', 'Completed', 'Cancelled'], true)
             ? ucfirst(trim((string)$input['status']))
             : 'Scheduled';
 
@@ -234,7 +234,7 @@ class GroomingController {
         $reminderDate = trim((string)$input['reminder_date']);
         $reminderTime = trim((string)$input['reminder_time']);
         $notificationEnabled = isset($input['notification_enabled']) ? ($input['notification_enabled'] ? 1 : 0) : 1;
-        $status = !empty($input['status']) && in_array(ucfirst(trim((string)$input['status'])), ['Scheduled', 'Completed'], true)
+        $status = !empty($input['status']) && in_array(ucfirst(trim((string)$input['status'])), ['Scheduled', 'Completed', 'Cancelled'], true)
             ? ucfirst(trim((string)$input['status']))
             : null;
 
@@ -303,7 +303,7 @@ class GroomingController {
         $currentStatus = $existing['status'] ?? 'Scheduled';
         $newStatus = !empty($input['status']) ? ucfirst(trim((string)$input['status'])) : ($currentStatus === 'Scheduled' ? 'Completed' : 'Scheduled');
 
-        if (!in_array($newStatus, ['Scheduled', 'Completed'], true)) {
+        if (!in_array($newStatus, ['Scheduled', 'Completed', 'Cancelled'], true)) {
             $newStatus = 'Completed';
         }
 

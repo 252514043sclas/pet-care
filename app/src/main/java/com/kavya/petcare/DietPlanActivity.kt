@@ -110,8 +110,10 @@ fun DietPlanScreen(onBack: () -> Unit) {
         hasNotifPermission = isGranted
         if (isGranted) {
             Toast.makeText(context, "Meal reminders enabled!", Toast.LENGTH_SHORT).show()
-            val petId = activePet.id.toIntOrNull() ?: 1
-            MealNotificationScheduler.rescheduleAllForPet(context, petId, activePet.name, mealSchedules)
+            val petId = activePet.id.toIntOrNull()
+            if (petId != null && petId > 0) {
+                MealNotificationScheduler.rescheduleAllForPet(context, petId, activePet.name, mealSchedules)
+            }
         } else {
             Toast.makeText(context, "Notifications are required for meal alerts", Toast.LENGTH_LONG).show()
         }

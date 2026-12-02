@@ -61,7 +61,7 @@ object GroomingNotificationScheduler {
 
     fun getRequestCode(reminderId: Int): Int {
         val safeId = if (reminderId > 0) reminderId else 1
-        return 300000 + safeId
+        return 500000 + safeId
     }
 
     /**
@@ -118,15 +118,28 @@ object GroomingNotificationScheduler {
 
     fun scheduleReminder(context: Context, reminder: GroomingReminderDto, targetUserId: Int? = null) {
         val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
-        val userId = targetUserId ?: (if (reminder.userId > 0) reminder.userId else session.getUserId())
+        val activeUserId = session.getUserId()
+        val userId = targetUserId ?: (if (reminder.userId > 0) reminder.userId else activeUserId)
 
-        if (userId <= 0 || !session.isLoggedIn()) {
-            Log.w(TAG, "Cannot schedule reminder: No authenticated user session (reminder ID: ${reminder.id})")
+        if (!session.isLoggedIn() || activeUserId <= 0 || userId <= 0 || userId != activeUserId) {
+            Log.w(TAG, "Cannot schedule reminder: Session invalid or user mismatch (target: $userId, active: $activeUserId)")
             cancelReminder(context, reminder.id)
             return
         }
 
-        if (!reminder.notificationEnabled || reminder.isCompleted) {
+        if (reminder.userId > 0 && reminder.userId != activeUserId) {
+            Log.w(TAG, "Cannot schedule reminder ${reminder.id}: belongs to user ${reminder.userId}, active is $activeUserId")
+            cancelReminder(context, reminder.id)
+            return
+        }
+
+        if (reminder.petId <= 0 || !session.isPetOwnedByCurrentUser(reminder.petId)) {
+            Log.w(TAG, "Cannot schedule reminder ${reminder.id}: pet ${reminder.petId} not owned by user $activeUserId")
+            cancelReminder(context, reminder.id)
+            return
+        }
+
+        if (!reminder.notificationEnabled || reminder.isCompleted || reminder.status.equals("Cancelled", ignoreCase = true) || !session.isAppointmentNotifEnabled()) {
             cancelReminder(context, reminder.id)
             return
         }
@@ -219,6 +232,19 @@ object GroomingNotificationScheduler {
         untrackScheduledId(context, reminderId)
     }
 
+    fun cancelAllForPet(context: Context, petId: Int) {
+        if (petId <= 0) return
+        try {
+            val cached = com.kavya.petcare.data.local.GroomingCacheStore.getReminders(context)
+            cached.filter { it.petId == petId }.forEach { reminder ->
+                cancelReminder(context, reminder.id)
+            }
+            com.kavya.petcare.data.local.GroomingCacheStore.removeRemindersForPet(context, petId)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error cancelling grooming alarms for pet $petId: ${e.message}")
+        }
+    }
+
     fun cancelAll(context: Context) {
         try {
             val prefs = context.getSharedPreferences(PREF_SCHEDULED_ALARMS, Context.MODE_PRIVATE)
@@ -240,12 +266,23 @@ object GroomingNotificationScheduler {
 
     fun rescheduleAll(context: Context, reminders: List<GroomingReminderDto>, targetUserId: Int? = null) {
         val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
-        val activeUserId = targetUserId ?: session.getUserId()
+        val sessionUserId = session.getUserId()
+        val activeUserId = targetUserId ?: sessionUserId
+
+        if (!session.isLoggedIn() || sessionUserId <= 0 || activeUserId != sessionUserId) {
+            Log.w(TAG, "rescheduleAll aborted: session invalid or user mismatch ($activeUserId != $sessionUserId)")
+            return
+        }
 
         reminders.forEach { reminder ->
             val reminderUser = if (reminder.userId > 0) reminder.userId else activeUserId
-            if (activeUserId > 0 && reminderUser == activeUserId && reminder.notificationEnabled && !reminder.isCompleted) {
-                scheduleReminder(context, reminder, activeUserId)
+            if (reminderUser == sessionUserId &&
+                reminder.petId > 0 &&
+                session.isPetOwnedByCurrentUser(reminder.petId) &&
+                reminder.notificationEnabled &&
+                !reminder.isCompleted
+            ) {
+                scheduleReminder(context, reminder, sessionUserId)
             } else {
                 cancelReminder(context, reminder.id)
             }

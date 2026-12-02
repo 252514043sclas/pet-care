@@ -56,6 +56,9 @@
         <activity android:name=".GroomingCalendarActivity" android:exported="false" />
         <activity android:name=".GroomingGuideActivity" android:exported="false" />
         <activity android:name=".SettingsActivity" android:exported="false" />
+        <activity android:name=".VaccinationRemindersActivity" android:exported="false" />
+        <activity android:name=".MedicationRemindersActivity" android:exported="false" />
+        <activity android:name=".AppointmentRemindersActivity" android:exported="false" />
         <activity android:name=".HealthScoreDetailActivity" android:exported="false" />
         <activity android:name=".VaccinationDetailActivity" android:exported="false" />
         <activity
@@ -78,6 +81,15 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="com.kavya.petcare.ACTION_GROOMING_REMINDER" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Category Reminder Receiver (Vaccination, Medication, Appointments) -->
+        <receiver
+            android:name=".notifications.CategoryReminderReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.kavya.petcare.ACTION_CATEGORY_REMINDER" />
             </intent-filter>
         </receiver>
 

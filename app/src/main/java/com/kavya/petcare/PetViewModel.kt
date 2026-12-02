@@ -63,6 +63,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = PetCareRepository(application.applicationContext)
     private val session = SessionManager.getInstance(application.applicationContext)
 
+    private fun isCurrentSession(expectedUserId: Int, expectedGen: Long): Boolean {
+        return session.isLoggedIn() &&
+            expectedUserId > 0 &&
+            session.getUserId() == expectedUserId &&
+            session.getSessionGeneration() == expectedGen
+    }
+
     // UI Loading & Error StateFlows
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
@@ -168,11 +175,18 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     // User Preferences (Notifications & Theme)
     private val _preferences = MutableStateFlow(
         PreferencesDto(
+            userId = session.getUserId().coerceAtLeast(0),
+            notifVaccination = session.isVaccinationNotifEnabled(),
+            notifMedication = session.isMedicationNotifEnabled(),
+            notifAppointments = session.isAppointmentNotifEnabled(),
             themeMode = session.getThemeMode(),
             fontSize = session.getFontSize()
         )
     )
     val preferences: StateFlow<PreferencesDto> = _preferences.asStateFlow()
+
+    private val _isSavingPreferences = MutableStateFlow(false)
+    val isSavingPreferences: StateFlow<Boolean> = _isSavingPreferences.asStateFlow()
 
     // Dynamic Grooming Calendar Reminders
     private val _groomingReminders = MutableStateFlow<List<GroomingReminderDto>>(emptyList())
@@ -197,6 +211,19 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isLoadingVaccines = MutableStateFlow<Boolean>(false)
     val isLoadingVaccines: StateFlow<Boolean> = _isLoadingVaccines.asStateFlow()
+
+    // Dedicated Reminder Management States (Vaccination, Medication, Appointment)
+    private val _allVaccinationReminders = MutableStateFlow<List<EligibleVaccinationDto>>(emptyList())
+    val allVaccinationReminders: StateFlow<List<EligibleVaccinationDto>> = _allVaccinationReminders.asStateFlow()
+
+    private val _allMedicationReminders = MutableStateFlow<List<EligibleMedicationDto>>(emptyList())
+    val allMedicationReminders: StateFlow<List<EligibleMedicationDto>> = _allMedicationReminders.asStateFlow()
+
+    private val _allAppointments = MutableStateFlow<List<EligibleAppointmentDto>>(emptyList())
+    val allAppointments: StateFlow<List<EligibleAppointmentDto>> = _allAppointments.asStateFlow()
+
+    private val _isLoadingCategoryReminders = MutableStateFlow<Boolean>(false)
+    val isLoadingCategoryReminders: StateFlow<Boolean> = _isLoadingCategoryReminders.asStateFlow()
 
     init {
         // Only load and restore user data if there is an active session
@@ -327,8 +354,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     // Dashboard & Data Synchronization
     // ----------------------------------------------------
     fun refreshDashboard() {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) return
+
         viewModelScope.launch {
             repository.getDashboard().onSuccess { dash ->
+                if (!isCurrentSession(reqUserId, reqGen)) return@onSuccess
                 val p = dash.activePet
                 if (p != null && p.id > 0 && p.name.isNotBlank()) {
                     val profile = PetProfile(
@@ -482,8 +514,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadAllPets() {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) return
+
         viewModelScope.launch {
             repository.getPets().onSuccess { list ->
+                if (!isCurrentSession(reqUserId, reqGen)) return@onSuccess
                 _allPets.value = list
                 if (list.isEmpty()) {
                     _activePet.value = PetProfile()
@@ -642,12 +679,14 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isLoading.value = true
 
-            // 1. Cancel all scheduled alarms and clear notification cache
+            // 1. Cancel all scheduled alarms and clear notification cache BEFORE network call
             com.kavya.petcare.notifications.AccountNotificationManager.cancelAllScheduledNotifications(getApplication())
 
             repository.logout()
             com.kavya.petcare.ui.components.PetImageLoader.clearMemoryCache()
             WeightMealCacheStore.clearAll(getApplication())
+            // 2. Ensure any in-flight alarms/caches triggered during logout are also wiped
+            com.kavya.petcare.notifications.AccountNotificationManager.cancelAllScheduledNotifications(getApplication())
             _activePet.value = PetProfile()
             _userAvatarUrl.value = null
             _allPets.value = emptyList()
@@ -660,6 +699,9 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             _mealHistory.value = emptyList()
             _meals.value = emptyList()
             _foodAnalysis.value = null
+            _allVaccinationReminders.value = emptyList()
+            _allMedicationReminders.value = emptyList()
+            _allAppointments.value = emptyList()
             session.clearSession()
             resetShared()
             _isLoading.value = false
@@ -722,9 +764,19 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadPreferences() {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) return
+
         viewModelScope.launch {
             repository.getPreferences().onSuccess { prefs ->
+                if (!isCurrentSession(reqUserId, reqGen)) return@onSuccess
                 _preferences.value = prefs
+                session.saveNotificationPreferences(
+                    vaccination = prefs.notifVaccination,
+                    medication = prefs.notifMedication,
+                    appointments = prefs.notifAppointments
+                )
                 session.setThemeMode(prefs.themeMode)
                 session.setFontSize(prefs.fontSize)
             }
@@ -734,17 +786,10 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     fun updatePreferences(map: Map<String, Any>, onDone: ((Boolean, String) -> Unit)? = null) {
         val themeMode = map["theme_mode"] as? String
         val fontSize = map["font_size"] as? String
-        // Immediately apply locally for zero-latency UI update
-        themeMode?.let {
-            session.setThemeMode(it)
-            _preferences.value = _preferences.value.copy(themeMode = it)
-        }
-        fontSize?.let {
-            session.setFontSize(it)
-            _preferences.value = _preferences.value.copy(fontSize = it)
-        }
+        val reqPetId = _activePet.value.id.toIntOrNull()?.takeIf { it > 0 } ?: session.getActivePetId().takeIf { it > 0 }
 
         val req = UpdatePreferencesRequest(
+            petId = reqPetId,
             notifVaccination = map["notif_vaccination"] as? Boolean,
             notifMedication = map["notif_medication"] as? Boolean,
             notifAppointments = map["notif_appointments"] as? Boolean,
@@ -755,6 +800,14 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updatePreferences(request: UpdatePreferencesRequest, onDone: ((Boolean, String) -> Unit)? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            onDone?.invoke(false, "Session expired. Please log in again.")
+            return
+        }
+
+        val previousPrefs = _preferences.value
         request.themeMode?.let {
             session.setThemeMode(it)
             _preferences.value = _preferences.value.copy(themeMode = it)
@@ -763,15 +816,93 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             session.setFontSize(it)
             _preferences.value = _preferences.value.copy(fontSize = it)
         }
+        request.notifVaccination?.let {
+            _preferences.value = _preferences.value.copy(notifVaccination = it)
+        }
+        request.notifMedication?.let {
+            _preferences.value = _preferences.value.copy(notifMedication = it)
+        }
+        request.notifAppointments?.let {
+            _preferences.value = _preferences.value.copy(notifAppointments = it)
+        }
+        session.saveNotificationPreferences(
+            vaccination = _preferences.value.notifVaccination,
+            medication = _preferences.value.notifMedication,
+            appointments = _preferences.value.notifAppointments
+        )
 
         viewModelScope.launch {
+            _isSavingPreferences.value = true
             val result = repository.updatePreferences(request)
+            _isSavingPreferences.value = false
+
+            if (!isCurrentSession(reqUserId, reqGen)) {
+                return@launch
+            }
+
             result.onSuccess { updated ->
                 _preferences.value = updated
+                session.saveNotificationPreferences(
+                    vaccination = updated.notifVaccination,
+                    medication = updated.notifMedication,
+                    appointments = updated.notifAppointments
+                )
                 session.setThemeMode(updated.themeMode)
                 session.setFontSize(updated.fontSize)
-                onDone?.invoke(true, "Preferences updated")
+
+                val ctx = getApplication<Application>()
+                request.notifVaccination?.let { enabled ->
+                    com.kavya.petcare.notifications.AccountNotificationManager.applyCategoryPreference(
+                        context = ctx,
+                        userId = reqUserId,
+                        category = com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_VACCINATION,
+                        enabled = enabled,
+                        repository = repository,
+                        scope = viewModelScope
+                    )
+                }
+                request.notifMedication?.let { enabled ->
+                    com.kavya.petcare.notifications.AccountNotificationManager.applyCategoryPreference(
+                        context = ctx,
+                        userId = reqUserId,
+                        category = com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_MEDICATION,
+                        enabled = enabled,
+                        repository = repository,
+                        scope = viewModelScope
+                    )
+                }
+                request.notifAppointments?.let { enabled ->
+                    com.kavya.petcare.notifications.AccountNotificationManager.applyCategoryPreference(
+                        context = ctx,
+                        userId = reqUserId,
+                        category = com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                        enabled = enabled,
+                        repository = repository,
+                        scope = viewModelScope
+                    )
+                    if (enabled) {
+                        loadGroomingReminders()
+                    }
+                }
+
+                val statusMsg = when {
+                    request.notifVaccination == true -> "Vaccination reminders enabled and synced."
+                    request.notifVaccination == false -> "Vaccination reminders disabled."
+                    request.notifMedication == true -> "Medication reminders enabled and synced."
+                    request.notifMedication == false -> "Medication reminders disabled."
+                    request.notifAppointments == true -> "Appointment reminders enabled and synced."
+                    request.notifAppointments == false -> "Appointment reminders disabled."
+                    else -> "Preferences updated"
+                }
+                onDone?.invoke(true, statusMsg)
             }.onFailure { err ->
+                // Revert optimistic state on backend failure
+                _preferences.value = previousPrefs
+                session.saveNotificationPreferences(
+                    vaccination = previousPrefs.notifVaccination,
+                    medication = previousPrefs.notifMedication,
+                    appointments = previousPrefs.notifAppointments
+                )
                 onDone?.invoke(false, err.message ?: "Failed to update preferences")
             }
         }
@@ -827,6 +958,14 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     // Dynamic Grooming Reminders & Calendar
     // ----------------------------------------------------
     fun loadGroomingReminders(petId: Int? = null, status: String? = null, onComplete: (() -> Unit)? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            _groomingReminders.value = emptyList()
+            onComplete?.invoke()
+            return
+        }
+
         viewModelScope.launch {
             _isLoadingGrooming.value = true
             _groomingError.value = null
@@ -834,15 +973,31 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             val targetPetId = petId ?: _activePet.value.id.toIntOrNull()?.takeIf { it > 0 } ?: session.getActivePetId().takeIf { it > 0 }
 
             repository.getGroomingReminders(petId = targetPetId, status = status).onSuccess { reminders ->
-                _groomingReminders.value = reminders
+                if (!isCurrentSession(reqUserId, reqGen)) {
+                    onComplete?.invoke()
+                    return@onSuccess
+                }
+                val verified = reminders.filter {
+                    (it.userId <= 0 || it.userId == reqUserId) && session.isPetOwnedByCurrentUser(it.petId)
+                }
+                _groomingReminders.value = verified
                 _isLoadingGrooming.value = false
-                GroomingCacheStore.saveReminders(getApplication(), reminders)
-                GroomingNotificationScheduler.rescheduleAll(getApplication(), reminders, session.getUserId())
+                if (targetPetId != null && targetPetId > 0) {
+                    GroomingCacheStore.mergeRemindersForPet(getApplication(), targetPetId, verified)
+                } else {
+                    GroomingCacheStore.saveReminders(getApplication(), verified)
+                }
+                GroomingNotificationScheduler.rescheduleAll(getApplication(), verified, reqUserId)
                 onComplete?.invoke()
             }.onFailure { err ->
+                if (!isCurrentSession(reqUserId, reqGen)) {
+                    onComplete?.invoke()
+                    return@onFailure
+                }
                 _isLoadingGrooming.value = false
                 _groomingError.value = err.message
                 val cached = GroomingCacheStore.getReminders(getApplication())
+                    .filter { (targetPetId == null || it.petId == targetPetId) && session.isPetOwnedByCurrentUser(it.petId) }
                 if (cached.isNotEmpty()) {
                     _groomingReminders.value = cached
                 }
@@ -860,6 +1015,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         status: String = "Scheduled",
         onDone: (Boolean, String?) -> Unit
     ) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            onDone(false, "Session expired. Please log in again.")
+            return
+        }
+
         viewModelScope.launch {
             _isLoadingGrooming.value = true
             val request = CreateGroomingReminderRequest(
@@ -873,11 +1035,19 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
 
             repository.createGroomingReminder(request).onSuccess { newReminder ->
                 _isLoadingGrooming.value = false
+                if (!isCurrentSession(reqUserId, reqGen)) {
+                    onDone(true, null)
+                    return@onSuccess
+                }
                 _groomingReminders.value = listOf(newReminder) + _groomingReminders.value.filter { it.id != newReminder.id }
                 GroomingCacheStore.upsertReminder(getApplication(), newReminder)
-                if (newReminder.notificationEnabled && !newReminder.isCompleted) {
-                    GroomingNotificationScheduler.scheduleReminder(getApplication(), newReminder, session.getUserId())
+                if (newReminder.notificationEnabled && !newReminder.isCompleted && session.isAppointmentNotifEnabled()) {
+                    GroomingNotificationScheduler.scheduleReminder(getApplication(), newReminder, reqUserId)
                 }
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                    session.isAppointmentNotifEnabled()
+                )
                 refreshDashboard()
                 onDone(true, null)
             }.onFailure { err ->
@@ -898,6 +1068,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         status: String? = null,
         onDone: (Boolean, String?) -> Unit
     ) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            onDone(false, "Session expired. Please log in again.")
+            return
+        }
+
         viewModelScope.launch {
             _isLoadingGrooming.value = true
             val request = UpdateGroomingReminderRequest(
@@ -911,13 +1088,21 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
 
             repository.updateGroomingReminder(id, request).onSuccess { updated ->
                 _isLoadingGrooming.value = false
+                if (!isCurrentSession(reqUserId, reqGen)) {
+                    onDone(true, null)
+                    return@onSuccess
+                }
                 _groomingReminders.value = _groomingReminders.value.map { if (it.id == id) updated else it }
                 GroomingCacheStore.upsertReminder(getApplication(), updated)
-                if (updated.notificationEnabled && !updated.isCompleted) {
-                    GroomingNotificationScheduler.scheduleReminder(getApplication(), updated, session.getUserId())
+                if (updated.notificationEnabled && !updated.isCompleted && session.isAppointmentNotifEnabled()) {
+                    GroomingNotificationScheduler.scheduleReminder(getApplication(), updated, reqUserId)
                 } else {
                     GroomingNotificationScheduler.cancelReminder(getApplication(), id)
                 }
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                    session.isAppointmentNotifEnabled()
+                )
                 refreshDashboard()
                 onDone(true, null)
             }.onFailure { err ->
@@ -929,6 +1114,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateGroomingStatus(id: Int, newStatus: String, onDone: ((Boolean, String?) -> Unit)? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            onDone?.invoke(false, "Session expired.")
+            return
+        }
+
         viewModelScope.launch {
             // Optimistic update
             _groomingReminders.value = _groomingReminders.value.map {
@@ -941,31 +1133,53 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             repository.updateGroomingReminderStatus(id, newStatus).onSuccess { updated ->
+                if (!isCurrentSession(reqUserId, reqGen)) {
+                    onDone?.invoke(true, null)
+                    return@onSuccess
+                }
                 _groomingReminders.value = _groomingReminders.value.map { if (it.id == id) updated else it }
                 GroomingCacheStore.upsertReminder(getApplication(), updated)
-                if (updated.notificationEnabled && !updated.isCompleted) {
-                    GroomingNotificationScheduler.scheduleReminder(getApplication(), updated, session.getUserId())
+                if (updated.notificationEnabled && !updated.isCompleted && session.isAppointmentNotifEnabled()) {
+                    GroomingNotificationScheduler.scheduleReminder(getApplication(), updated, reqUserId)
+                } else {
+                    GroomingNotificationScheduler.cancelReminder(getApplication(), id)
                 }
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                    session.isAppointmentNotifEnabled()
+                )
                 refreshDashboard()
                 onDone?.invoke(true, null)
             }.onFailure { err ->
-                loadGroomingReminders()
+                if (isCurrentSession(reqUserId, reqGen)) {
+                    loadGroomingReminders()
+                }
                 onDone?.invoke(false, err.message ?: "Failed to update status")
             }
         }
     }
 
     fun deleteGroomingReminder(id: Int, onDone: ((Boolean, String?) -> Unit)? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
         viewModelScope.launch {
             GroomingNotificationScheduler.cancelReminder(getApplication(), id)
             _groomingReminders.value = _groomingReminders.value.filter { it.id != id }
             GroomingCacheStore.removeReminder(getApplication(), id)
 
             repository.deleteGroomingReminder(id).onSuccess {
-                refreshDashboard()
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                    session.isAppointmentNotifEnabled()
+                )
+                if (isCurrentSession(reqUserId, reqGen)) {
+                    refreshDashboard()
+                }
                 onDone?.invoke(true, null)
             }.onFailure { err ->
-                loadGroomingReminders()
+                if (isCurrentSession(reqUserId, reqGen)) {
+                    loadGroomingReminders()
+                }
                 onDone?.invoke(false, err.message ?: "Failed to delete reminder")
             }
         }
@@ -975,7 +1189,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     // Meal Operations & Feeding Schedules
     // ----------------------------------------------------
     fun loadMealSchedules(petId: Int? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
         val targetPetId = petId ?: _activePet.value.id.toIntOrNull() ?: session.getActivePetId()
+        if (!isCurrentSession(reqUserId, reqGen) || targetPetId <= 0) {
+            _mealSchedules.value = emptyList()
+            return
+        }
         val petName = _activePet.value.name
 
         // Instant local cache load
@@ -986,18 +1206,26 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             repository.getMealSchedule(targetPetId).onSuccess { list ->
-                _mealSchedules.value = list
-                FeedingScheduleStore.saveSchedules(getApplication(), targetPetId, list, petName)
-                MealNotificationScheduler.rescheduleAllForPet(getApplication(), targetPetId, petName, list, session.getUserId())
+                if (!isCurrentSession(reqUserId, reqGen)) return@onSuccess
+                val verified = list.filter { it.petId == targetPetId && session.isPetOwnedByCurrentUser(it.petId) }
+                _mealSchedules.value = verified
+                FeedingScheduleStore.saveSchedules(getApplication(), targetPetId, verified, petName)
+                MealNotificationScheduler.rescheduleAllForPet(getApplication(), targetPetId, petName, verified, reqUserId)
             }
-            loadDietSummary(targetPetId)
+            if (isCurrentSession(reqUserId, reqGen)) {
+                loadDietSummary(targetPetId)
+            }
         }
     }
 
     fun loadDietSummary(petId: Int? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
         val targetPetId = petId ?: _activePet.value.id.toIntOrNull() ?: session.getActivePetId()
+        if (!isCurrentSession(reqUserId, reqGen) || targetPetId <= 0) return
         viewModelScope.launch {
             repository.getDietSummary(targetPetId).onSuccess { summary ->
+                if (!isCurrentSession(reqUserId, reqGen)) return@onSuccess
                 _dietSummary.value = summary
             }
         }
@@ -1014,7 +1242,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: (() -> Unit)? = null,
         onError: ((String) -> Unit)? = null
     ) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
         val targetPetId = _activePet.value.id.toIntOrNull() ?: session.getActivePetId()
+        if (!isCurrentSession(reqUserId, reqGen) || targetPetId <= 0) {
+            onError?.invoke("Please select an active pet profile first.")
+            return
+        }
         val petName = _activePet.value.name
         viewModelScope.launch {
             _isLoading.value = true
@@ -1032,11 +1266,15 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             val result = repository.createMealSchedule(request)
             _isLoading.value = false
             result.onSuccess { created ->
+                if (!isCurrentSession(reqUserId, reqGen)) {
+                    onSuccess?.invoke()
+                    return@onSuccess
+                }
                 val updatedList = _mealSchedules.value + created
                 _mealSchedules.value = updatedList
                 FeedingScheduleStore.updateScheduleInCache(getApplication(), targetPetId, created)
                 if (created.isReminderEnabled == 1) {
-                    MealNotificationScheduler.scheduleMealReminder(getApplication(), created, petName, targetPetId, session.getUserId())
+                    MealNotificationScheduler.scheduleMealReminder(getApplication(), created, petName, targetPetId, reqUserId)
                 }
                 loadDietSummary()
                 onSuccess?.invoke()
@@ -1058,7 +1296,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: (() -> Unit)? = null,
         onError: ((String) -> Unit)? = null
     ) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
         val targetPetId = _activePet.value.id.toIntOrNull() ?: session.getActivePetId()
+        if (!isCurrentSession(reqUserId, reqGen) || targetPetId <= 0) {
+            onError?.invoke("Session expired or no active pet.")
+            return
+        }
         val petName = _activePet.value.name
         viewModelScope.launch {
             _isLoading.value = true
@@ -1075,11 +1319,15 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             val result = repository.updateMealSchedule(id, request)
             _isLoading.value = false
             result.onSuccess { updated ->
+                if (!isCurrentSession(reqUserId, reqGen)) {
+                    onSuccess?.invoke()
+                    return@onSuccess
+                }
                 val updatedList = _mealSchedules.value.map { if (it.id == id) updated else it }
                 _mealSchedules.value = updatedList
                 FeedingScheduleStore.updateScheduleInCache(getApplication(), targetPetId, updated)
                 if (updated.isReminderEnabled == 1) {
-                    MealNotificationScheduler.scheduleMealReminder(getApplication(), updated, petName, targetPetId, session.getUserId())
+                    MealNotificationScheduler.scheduleMealReminder(getApplication(), updated, petName, targetPetId, reqUserId)
                 } else {
                     MealNotificationScheduler.cancelMealReminder(getApplication(), targetPetId, updated.id)
                 }
@@ -1092,16 +1340,20 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteMealSchedule(id: Int, onSuccess: (() -> Unit)? = null, onError: ((String) -> Unit)? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
         val targetPetId = _activePet.value.id.toIntOrNull() ?: session.getActivePetId()
         viewModelScope.launch {
             _isLoading.value = true
             val result = repository.deleteMealSchedule(id)
             _isLoading.value = false
             result.onSuccess {
-                _mealSchedules.value = _mealSchedules.value.filter { it.id != id }
-                FeedingScheduleStore.deleteScheduleFromCache(getApplication(), targetPetId, id)
+                if (isCurrentSession(reqUserId, reqGen)) {
+                    _mealSchedules.value = _mealSchedules.value.filter { it.id != id }
+                    FeedingScheduleStore.deleteScheduleFromCache(getApplication(), targetPetId, id)
+                    loadDietSummary()
+                }
                 MealNotificationScheduler.cancelMealReminder(getApplication(), targetPetId, id)
-                loadDietSummary()
                 onSuccess?.invoke()
             }.onFailure { err ->
                 onError?.invoke(err.message ?: "Failed to delete meal schedule")
@@ -1110,7 +1362,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleMealReminder(id: Int, onDone: ((Boolean) -> Unit)? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
         val targetPetId = _activePet.value.id.toIntOrNull() ?: session.getActivePetId()
+        if (!isCurrentSession(reqUserId, reqGen) || targetPetId <= 0) {
+            onDone?.invoke(false)
+            return
+        }
         val petName = _activePet.value.name
         val current = _mealSchedules.value.find { it.id == id } ?: return
         val newStatus = if (current.isReminderEnabled == 1) 0 else 1
@@ -1121,7 +1379,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         FeedingScheduleStore.updateScheduleInCache(getApplication(), targetPetId, optimistic)
 
         if (newStatus == 1) {
-            MealNotificationScheduler.scheduleMealReminder(getApplication(), optimistic, petName, targetPetId, session.getUserId())
+            MealNotificationScheduler.scheduleMealReminder(getApplication(), optimistic, petName, targetPetId, reqUserId)
         } else {
             MealNotificationScheduler.cancelMealReminder(getApplication(), targetPetId, id)
         }
@@ -1129,15 +1387,23 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = repository.toggleMealReminder(id)
             result.onSuccess { updated ->
+                if (!isCurrentSession(reqUserId, reqGen)) {
+                    onDone?.invoke(true)
+                    return@onSuccess
+                }
                 _mealSchedules.value = _mealSchedules.value.map { if (it.id == id) updated else it }
                 FeedingScheduleStore.updateScheduleInCache(getApplication(), targetPetId, updated)
                 onDone?.invoke(true)
             }.onFailure {
+                if (!isCurrentSession(reqUserId, reqGen)) {
+                    onDone?.invoke(false)
+                    return@onFailure
+                }
                 // Revert on failure
                 _mealSchedules.value = _mealSchedules.value.map { if (it.id == id) current else it }
                 FeedingScheduleStore.updateScheduleInCache(getApplication(), targetPetId, current)
                 if (current.isReminderEnabled == 1) {
-                    MealNotificationScheduler.scheduleMealReminder(getApplication(), current, petName, targetPetId, session.getUserId())
+                    MealNotificationScheduler.scheduleMealReminder(getApplication(), current, petName, targetPetId, reqUserId)
                 } else {
                     MealNotificationScheduler.cancelMealReminder(getApplication(), targetPetId, id)
                 }
@@ -1560,10 +1826,30 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun syncCategoryIfEnabled(category: String, enabled: Boolean) {
+        val uid = session.getUserId()
+        if (uid > 0 && session.isLoggedIn()) {
+            com.kavya.petcare.notifications.AccountNotificationManager.applyCategoryPreference(
+                context = getApplication(),
+                userId = uid,
+                category = category,
+                enabled = enabled,
+                repository = repository,
+                scope = viewModelScope
+            )
+        }
+    }
+
     fun addHealthRecord(petId: Int, request: CreateHealthRecordRequest, onDone: (Boolean, String?) -> Unit) {
         viewModelScope.launch {
             _isLoadingHealthScore.value = true
             repository.addPetHealthRecord(petId, request).onSuccess {
+                if (request.recordType.equals("Medication", ignoreCase = true)) {
+                    syncCategoryIfEnabled(
+                        com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_MEDICATION,
+                        session.isMedicationNotifEnabled()
+                    )
+                }
                 loadHealthScore(petId) {
                     refreshDashboard()
                     _isLoadingHealthScore.value = false
@@ -1580,6 +1866,10 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isLoadingHealthScore.value = true
             repository.updatePetHealthRecord(petId, recordId, request).onSuccess {
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_MEDICATION,
+                    session.isMedicationNotifEnabled()
+                )
                 loadHealthScore(petId) {
                     refreshDashboard()
                     _isLoadingHealthScore.value = false
@@ -1596,6 +1886,10 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isLoadingHealthScore.value = true
             repository.deletePetHealthRecord(petId, recordId).onSuccess {
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_MEDICATION,
+                    session.isMedicationNotifEnabled()
+                )
                 loadHealthScore(petId) {
                     refreshDashboard()
                     _isLoadingHealthScore.value = false
@@ -1638,6 +1932,10 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isLoadingVaccines.value = true
             repository.addPetVaccination(petId, request).onSuccess {
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_VACCINATION,
+                    session.isVaccinationNotifEnabled()
+                )
                 loadVaccinations(petId)
                 loadHealthScore(petId)
                 refreshDashboard()
@@ -1654,6 +1952,10 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isLoadingVaccines.value = true
             repository.updatePetVaccination(petId, vaccineId, request).onSuccess {
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_VACCINATION,
+                    session.isVaccinationNotifEnabled()
+                )
                 loadVaccinations(petId)
                 loadHealthScore(petId)
                 refreshDashboard()
@@ -1670,6 +1972,10 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isLoadingVaccines.value = true
             repository.deletePetVaccination(petId, vaccineId).onSuccess {
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_VACCINATION,
+                    session.isVaccinationNotifEnabled()
+                )
                 loadVaccinations(petId)
                 loadHealthScore(petId)
                 refreshDashboard()
@@ -1678,6 +1984,451 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 _isLoadingVaccines.value = false
                 onDone(false, err.message ?: "Failed to delete vaccination record")
+            }
+        }
+    }
+
+    // ----------------------------------------------------
+    // Dedicated Reminder Management (Vaccination, Medication, Appointments)
+    // ----------------------------------------------------
+    fun loadAllVaccinationReminders(petId: Int? = null, onDone: (() -> Unit)? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            _allVaccinationReminders.value = emptyList()
+            onDone?.invoke()
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            repository.getAllVaccinations(petId).onSuccess { list ->
+                if (isCurrentSession(reqUserId, reqGen)) {
+                    _allVaccinationReminders.value = list.filter { it.userId <= 0 || it.userId == reqUserId }
+                }
+                _isLoadingCategoryReminders.value = false
+                onDone?.invoke()
+            }.onFailure {
+                _isLoadingCategoryReminders.value = false
+                onDone?.invoke()
+            }
+        }
+    }
+
+    fun saveVaccinationReminder(
+        editVaccineId: Int? = null,
+        request: CreateVaccinationRequest,
+        onDone: (Boolean, String?) -> Unit
+    ) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            onDone(false, "Session expired")
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            val result = if (editVaccineId != null && editVaccineId > 0) {
+                repository.updateVaccinationReminder(editVaccineId, request)
+            } else {
+                repository.createVaccinationReminder(request)
+            }
+            result.onSuccess {
+                if (request.notificationEnabled && !session.isVaccinationNotifEnabled()) {
+                    session.saveNotificationPreferences(
+                        vaccination = true,
+                        medication = session.isMedicationNotifEnabled(),
+                        appointments = session.isAppointmentNotifEnabled()
+                    )
+                    _preferences.value = _preferences.value.copy(notifVaccination = true)
+                    repository.updatePreferences(UpdatePreferencesRequest(notifVaccination = true))
+                }
+                if (editVaccineId != null && editVaccineId > 0) {
+                    com.kavya.petcare.notifications.CategoryReminderCacheStore.clearTriggeredForRecord(
+                        getApplication(),
+                        com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_VACCINATION,
+                        editVaccineId
+                    )
+                }
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_VACCINATION,
+                    session.isVaccinationNotifEnabled()
+                )
+                loadAllVaccinationReminders()
+                request.petId?.let { loadVaccinations(it); loadHealthScore(it) }
+                refreshDashboard()
+                _isLoadingCategoryReminders.value = false
+                onDone(true, null)
+            }.onFailure { err ->
+                _isLoadingCategoryReminders.value = false
+                onDone(false, err.message ?: "Failed to save vaccination reminder")
+            }
+        }
+    }
+
+    fun toggleVaccinationReminderNotification(
+        item: EligibleVaccinationDto,
+        enabled: Boolean,
+        onDone: (Boolean, String?) -> Unit
+    ) {
+        saveVaccinationReminder(
+            editVaccineId = item.vaccineId,
+            request = CreateVaccinationRequest(
+                petId = item.petId,
+                vaccineName = item.vaccineName,
+                vaccinationDate = item.vaccinationDate,
+                nextDueDate = item.nextDueDate,
+                reminderDate = item.reminderDate,
+                reminderTime = item.reminderTime,
+                batchNumber = item.batchNumber,
+                clinicName = item.clinicName,
+                notes = item.notes,
+                notificationEnabled = enabled
+            ),
+            onDone = onDone
+        )
+    }
+
+    fun deleteVaccinationReminder(vaccineId: Int, onDone: (Boolean, String?) -> Unit) {
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            val uid = session.getUserId()
+            if (uid > 0) {
+                com.kavya.petcare.notifications.CategoryReminderScheduler.cancelRequestCode(
+                    getApplication(),
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.getRequestCode(
+                        uid,
+                        com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_VACCINATION,
+                        vaccineId,
+                        "vaccine"
+                    )
+                )
+            }
+            repository.deleteVaccinationReminder(vaccineId).onSuccess {
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_VACCINATION,
+                    session.isVaccinationNotifEnabled()
+                )
+                loadAllVaccinationReminders()
+                loadVaccinations()
+                loadHealthScore()
+                refreshDashboard()
+                _isLoadingCategoryReminders.value = false
+                onDone(true, null)
+            }.onFailure { err ->
+                _isLoadingCategoryReminders.value = false
+                onDone(false, err.message ?: "Failed to delete vaccination reminder")
+            }
+        }
+    }
+
+    fun loadAllMedicationReminders(petId: Int? = null, onDone: (() -> Unit)? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            _allMedicationReminders.value = emptyList()
+            onDone?.invoke()
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            repository.getAllMedications(petId).onSuccess { list ->
+                if (isCurrentSession(reqUserId, reqGen)) {
+                    _allMedicationReminders.value = list.filter { it.userId <= 0 || it.userId == reqUserId }
+                }
+                _isLoadingCategoryReminders.value = false
+                onDone?.invoke()
+            }.onFailure {
+                _isLoadingCategoryReminders.value = false
+                onDone?.invoke()
+            }
+        }
+    }
+
+    fun saveMedicationReminder(
+        petId: Int,
+        editMedId: Int? = null,
+        request: CreateMedicationRequest,
+        onDone: (Boolean, String?) -> Unit
+    ) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            onDone(false, "Session expired")
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            val result = if (editMedId != null && editMedId > 0) {
+                repository.updateMedication(editMedId, request.copy(petId = petId))
+            } else {
+                repository.createPetMedication(petId, request.copy(petId = petId))
+            }
+            result.onSuccess {
+                if (request.notificationEnabled && request.status.equals("Active", ignoreCase = true) && !session.isMedicationNotifEnabled()) {
+                    session.saveNotificationPreferences(
+                        vaccination = session.isVaccinationNotifEnabled(),
+                        medication = true,
+                        appointments = session.isAppointmentNotifEnabled()
+                    )
+                    _preferences.value = _preferences.value.copy(notifMedication = true)
+                    repository.updatePreferences(UpdatePreferencesRequest(notifMedication = true))
+                }
+                if (editMedId != null && editMedId > 0) {
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.cancelMedicationSlots(
+                        getApplication(),
+                        reqUserId,
+                        editMedId
+                    )
+                }
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_MEDICATION,
+                    session.isMedicationNotifEnabled()
+                )
+                loadAllMedicationReminders()
+                refreshDashboard()
+                _isLoadingCategoryReminders.value = false
+                onDone(true, null)
+            }.onFailure { err ->
+                _isLoadingCategoryReminders.value = false
+                onDone(false, err.message ?: "Failed to save medication reminder")
+            }
+        }
+    }
+
+    fun updateMedicationReminderStatus(medId: Int, status: String, onDone: (Boolean, String?) -> Unit) {
+        val uid = session.getUserId()
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            repository.updateMedicationStatus(medId, status).onSuccess {
+                if (uid > 0 && status.equals("Completed", ignoreCase = true)) {
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.cancelMedicationSlots(
+                        getApplication(),
+                        uid,
+                        medId
+                    )
+                }
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_MEDICATION,
+                    session.isMedicationNotifEnabled()
+                )
+                loadAllMedicationReminders()
+                refreshDashboard()
+                _isLoadingCategoryReminders.value = false
+                onDone(true, null)
+            }.onFailure { err ->
+                _isLoadingCategoryReminders.value = false
+                onDone(false, err.message ?: "Failed to update medication status")
+            }
+        }
+    }
+
+    fun toggleMedicationReminderNotification(
+        item: EligibleMedicationDto,
+        enabled: Boolean,
+        onDone: (Boolean, String?) -> Unit
+    ) {
+        saveMedicationReminder(
+            petId = item.petId,
+            editMedId = item.id,
+            request = CreateMedicationRequest(
+                petId = item.petId,
+                medicineName = item.medicineName,
+                dosage = item.dosage,
+                frequency = item.frequency,
+                scheduledTime = item.scheduledTime,
+                additionalTimes = item.additionalTimes,
+                startDate = item.startDate,
+                endDate = item.endDate,
+                notes = item.notes,
+                status = item.status,
+                notificationEnabled = enabled
+            ),
+            onDone = onDone
+        )
+    }
+
+    fun deleteMedicationReminder(medId: Int, onDone: (Boolean, String?) -> Unit) {
+        val uid = session.getUserId()
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            if (uid > 0) {
+                com.kavya.petcare.notifications.CategoryReminderScheduler.cancelMedicationSlots(
+                    getApplication(),
+                    uid,
+                    medId
+                )
+            }
+            repository.deleteMedicationById(medId).onSuccess {
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_MEDICATION,
+                    session.isMedicationNotifEnabled()
+                )
+                loadAllMedicationReminders()
+                refreshDashboard()
+                _isLoadingCategoryReminders.value = false
+                onDone(true, null)
+            }.onFailure { err ->
+                _isLoadingCategoryReminders.value = false
+                onDone(false, err.message ?: "Failed to delete medication reminder")
+            }
+        }
+    }
+
+    fun loadAllAppointments(petId: Int? = null, onDone: (() -> Unit)? = null) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            _allAppointments.value = emptyList()
+            onDone?.invoke()
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            repository.getAppointments(petId).onSuccess { list ->
+                if (isCurrentSession(reqUserId, reqGen)) {
+                    _allAppointments.value = list.filter { it.userId <= 0 || it.userId == reqUserId }
+                }
+                _isLoadingCategoryReminders.value = false
+                onDone?.invoke()
+            }.onFailure {
+                _isLoadingCategoryReminders.value = false
+                onDone?.invoke()
+            }
+        }
+    }
+
+    fun saveAppointmentReminder(
+        editId: Int? = null,
+        request: CreateAppointmentRequest,
+        onDone: (Boolean, String?) -> Unit
+    ) {
+        val reqUserId = session.getUserId()
+        val reqGen = session.getSessionGeneration()
+        if (!isCurrentSession(reqUserId, reqGen)) {
+            onDone(false, "Session expired")
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            val result = if (editId != null && editId > 0) {
+                repository.updateAppointment(editId, request)
+            } else {
+                repository.createAppointment(request)
+            }
+            result.onSuccess {
+                if (request.notificationEnabled && request.status.equals("Scheduled", ignoreCase = true) && !session.isAppointmentNotifEnabled()) {
+                    session.saveNotificationPreferences(
+                        vaccination = session.isVaccinationNotifEnabled(),
+                        medication = session.isMedicationNotifEnabled(),
+                        appointments = true
+                    )
+                    _preferences.value = _preferences.value.copy(notifAppointments = true)
+                    repository.updatePreferences(UpdatePreferencesRequest(notifAppointments = true))
+                }
+                if (editId != null && editId > 0) {
+                    com.kavya.petcare.notifications.CategoryReminderCacheStore.clearTriggeredForRecord(
+                        getApplication(),
+                        com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                        editId
+                    )
+                }
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                    session.isAppointmentNotifEnabled()
+                )
+                loadAllAppointments()
+                refreshDashboard()
+                _isLoadingCategoryReminders.value = false
+                onDone(true, null)
+            }.onFailure { err ->
+                _isLoadingCategoryReminders.value = false
+                onDone(false, err.message ?: "Failed to save appointment")
+            }
+        }
+    }
+
+    fun updateAppointmentReminderStatus(id: Int, status: String, onDone: (Boolean, String?) -> Unit) {
+        val uid = session.getUserId()
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            repository.updateAppointmentStatus(id, status).onSuccess {
+                if (uid > 0 && !status.equals("Scheduled", ignoreCase = true)) {
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.cancelRequestCode(
+                        getApplication(),
+                        com.kavya.petcare.notifications.CategoryReminderScheduler.getRequestCode(
+                            uid,
+                            com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                            id,
+                            "vet_appointment"
+                        )
+                    )
+                }
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                    session.isAppointmentNotifEnabled()
+                )
+                loadAllAppointments()
+                refreshDashboard()
+                _isLoadingCategoryReminders.value = false
+                onDone(true, null)
+            }.onFailure { err ->
+                _isLoadingCategoryReminders.value = false
+                onDone(false, err.message ?: "Failed to update appointment status")
+            }
+        }
+    }
+
+    fun toggleAppointmentReminderNotification(
+        item: EligibleAppointmentDto,
+        enabled: Boolean,
+        onDone: (Boolean, String?) -> Unit
+    ) {
+        saveAppointmentReminder(
+            editId = item.id,
+            request = CreateAppointmentRequest(
+                petId = item.petId,
+                appointmentType = item.appointmentType,
+                title = item.title,
+                clinicOrVet = item.clinicOrVet,
+                clinicAddress = item.clinicAddress,
+                appointmentDate = item.appointmentDate,
+                appointmentTime = item.appointmentTime,
+                status = item.status,
+                notes = item.notes,
+                notificationEnabled = enabled,
+                remindBeforeMinutes = item.remindBeforeMinutes
+            ),
+            onDone = onDone
+        )
+    }
+
+    fun deleteAppointmentReminder(id: Int, onDone: (Boolean, String?) -> Unit) {
+        val uid = session.getUserId()
+        viewModelScope.launch {
+            _isLoadingCategoryReminders.value = true
+            if (uid > 0) {
+                com.kavya.petcare.notifications.CategoryReminderScheduler.cancelRequestCode(
+                    getApplication(),
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.getRequestCode(
+                        uid,
+                        com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                        id,
+                        "vet_appointment"
+                    )
+                )
+            }
+            repository.deleteAppointment(id).onSuccess {
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
+                    session.isAppointmentNotifEnabled()
+                )
+                loadAllAppointments()
+                refreshDashboard()
+                _isLoadingCategoryReminders.value = false
+                onDone(true, null)
+            }.onFailure { err ->
+                _isLoadingCategoryReminders.value = false
+                onDone(false, err.message ?: "Failed to delete appointment")
             }
         }
     }

@@ -39,9 +39,9 @@ class MealReminderReceiver : BroadcastReceiver() {
             return
         }
 
-        // 1. Session & Account Ownership Validation
+        // 1. Strict Session, User, and Pet Ownership Validation
         val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
-        if (!session.isLoggedIn()) {
+        if (!session.isLoggedIn() || session.getUserId() <= 0) {
             Log.w(TAG, "Suppressed meal notification: User is logged out. Cancelling alarm (Schedule: $scheduleId, Pet: $petId).")
             MealNotificationScheduler.cancelMealReminder(context, petId, scheduleId)
             return
@@ -49,8 +49,14 @@ class MealReminderReceiver : BroadcastReceiver() {
 
         val currentUserId = session.getUserId()
         val reminderUserId = intent.getIntExtra(MealNotificationScheduler.EXTRA_USER_ID, -1)
-        if (reminderUserId != -1 && reminderUserId != currentUserId) {
-            Log.w(TAG, "Suppressed meal notification: Schedule belongs to user $reminderUserId, but active user is $currentUserId. Cancelling alarm.")
+        if (reminderUserId <= 0 || reminderUserId != currentUserId) {
+            Log.w(TAG, "Suppressed meal notification: Schedule user ($reminderUserId) does not match active user ($currentUserId). Cancelling alarm.")
+            MealNotificationScheduler.cancelMealReminder(context, petId, scheduleId)
+            return
+        }
+
+        if (!session.isPetOwnedByCurrentUser(petId)) {
+            Log.w(TAG, "Suppressed meal notification: Pet $petId is not owned by active user $currentUserId. Cancelling alarm.")
             MealNotificationScheduler.cancelMealReminder(context, petId, scheduleId)
             return
         }

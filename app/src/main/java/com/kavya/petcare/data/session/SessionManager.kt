@@ -32,6 +32,12 @@ class SessionManager private constructor(context: Context) {
         private const val KEY_ONBOARDING_COMPLETED = "key_onboarding_completed"
         private const val KEY_THEME_MODE = "key_theme_mode"
         private const val KEY_FONT_SIZE = "key_font_size"
+        private const val KEY_SESSION_GENERATION = "key_session_generation"
+        private const val KEY_OWNED_PET_IDS = "key_owned_pet_ids"
+        private const val KEY_OWNED_PETS_USER_ID = "key_owned_pets_user_id"
+        private const val KEY_NOTIF_VACCINATION = "key_notif_vaccination"
+        private const val KEY_NOTIF_MEDICATION = "key_notif_medication"
+        private const val KEY_NOTIF_APPOINTMENTS = "key_notif_appointments"
 
         @Volatile
         private var INSTANCE: SessionManager? = null
@@ -44,20 +50,83 @@ class SessionManager private constructor(context: Context) {
     }
 
     fun saveAuthSession(token: String, userId: Int, userName: String, email: String, activePetId: Int? = null) {
+        val nextGen = prefs.getLong(KEY_SESSION_GENERATION, 0L) + 1L
         prefs.edit().apply {
+            putLong(KEY_SESSION_GENERATION, nextGen)
             putString(KEY_AUTH_TOKEN, token)
             putInt(KEY_USER_ID, userId)
             putString(KEY_USER_NAME, userName)
             putString(KEY_USER_EMAIL, email)
             if (activePetId != null && activePetId > 0) {
                 putInt(KEY_ACTIVE_PET_ID, activePetId)
+                putInt(KEY_OWNED_PETS_USER_ID, userId)
+                putStringSet(KEY_OWNED_PET_IDS, setOf(activePetId.toString()))
             } else {
                 remove(KEY_ACTIVE_PET_ID)
+                remove(KEY_OWNED_PETS_USER_ID)
+                remove(KEY_OWNED_PET_IDS)
             }
             putBoolean(KEY_ONBOARDING_COMPLETED, true)
             apply()
         }
     }
+
+    fun getSessionGeneration(): Long = prefs.getLong(KEY_SESSION_GENERATION, 0L)
+
+    fun setOwnedPetIds(userId: Int, petIds: Set<Int>) {
+        if (userId <= 0 || userId != getUserId()) return
+        prefs.edit()
+            .putInt(KEY_OWNED_PETS_USER_ID, userId)
+            .putStringSet(KEY_OWNED_PET_IDS, petIds.filter { it > 0 }.map { it.toString() }.toSet())
+            .apply()
+    }
+
+    fun addOwnedPetId(userId: Int, petId: Int) {
+        if (userId <= 0 || petId <= 0 || userId != getUserId()) return
+        val current = if (prefs.getInt(KEY_OWNED_PETS_USER_ID, -1) == userId) {
+            prefs.getStringSet(KEY_OWNED_PET_IDS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        } else {
+            mutableSetOf()
+        }
+        current.add(petId.toString())
+        prefs.edit()
+            .putInt(KEY_OWNED_PETS_USER_ID, userId)
+            .putStringSet(KEY_OWNED_PET_IDS, current)
+            .apply()
+    }
+
+    fun removeOwnedPetId(userId: Int, petId: Int) {
+        if (userId <= 0 || petId <= 0 || userId != getUserId()) return
+        if (prefs.getInt(KEY_OWNED_PETS_USER_ID, -1) != userId) return
+        val current = prefs.getStringSet(KEY_OWNED_PET_IDS, emptySet())?.toMutableSet() ?: return
+        current.remove(petId.toString())
+        prefs.edit().putStringSet(KEY_OWNED_PET_IDS, current).apply()
+    }
+
+    fun isPetOwnedByCurrentUser(petId: Int): Boolean {
+        val currentUserId = getUserId()
+        if (!isLoggedIn() || currentUserId <= 0 || petId <= 0) return false
+        val syncedForUser = prefs.getInt(KEY_OWNED_PETS_USER_ID, -1)
+        if (syncedForUser != currentUserId) {
+            // Owned pets list not yet synced for this user; check active pet ID if set
+            val activeId = getActivePetId()
+            return activeId <= 0 || activeId == petId
+        }
+        val owned = prefs.getStringSet(KEY_OWNED_PET_IDS, emptySet()) ?: emptySet()
+        return owned.contains(petId.toString())
+    }
+
+    fun saveNotificationPreferences(vaccination: Boolean, medication: Boolean, appointments: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_NOTIF_VACCINATION, vaccination)
+            .putBoolean(KEY_NOTIF_MEDICATION, medication)
+            .putBoolean(KEY_NOTIF_APPOINTMENTS, appointments)
+            .apply()
+    }
+
+    fun isVaccinationNotifEnabled(): Boolean = prefs.getBoolean(KEY_NOTIF_VACCINATION, true)
+    fun isMedicationNotifEnabled(): Boolean = prefs.getBoolean(KEY_NOTIF_MEDICATION, true)
+    fun isAppointmentNotifEnabled(): Boolean = prefs.getBoolean(KEY_NOTIF_APPOINTMENTS, true)
 
     fun updateUserInfo(userId: Int? = null, userName: String? = null, email: String? = null, avatarUrl: String? = null) {
         prefs.edit().apply {
@@ -227,12 +296,19 @@ class SessionManager private constructor(context: Context) {
     }
 
     fun clearSession() {
+        val nextGen = prefs.getLong(KEY_SESSION_GENERATION, 0L) + 1L
         prefs.edit().apply {
+            putLong(KEY_SESSION_GENERATION, nextGen)
             remove(KEY_AUTH_TOKEN)
             remove(KEY_USER_ID)
             remove(KEY_USER_NAME)
             remove(KEY_USER_EMAIL)
             remove(KEY_USER_AVATAR_URL)
+            remove(KEY_OWNED_PET_IDS)
+            remove(KEY_OWNED_PETS_USER_ID)
+            remove(KEY_NOTIF_VACCINATION)
+            remove(KEY_NOTIF_MEDICATION)
+            remove(KEY_NOTIF_APPOINTMENTS)
             remove(KEY_ACTIVE_PET_ID)
             remove(KEY_ACTIVE_PET_NAME)
             remove(KEY_ACTIVE_PET_TYPE)

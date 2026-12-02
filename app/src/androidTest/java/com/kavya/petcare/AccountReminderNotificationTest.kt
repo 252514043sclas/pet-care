@@ -6,10 +6,16 @@ import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.kavya.petcare.data.local.GroomingCacheStore
+import com.kavya.petcare.data.models.EligibleAppointmentDto
+import com.kavya.petcare.data.models.EligibleMedicationDto
+import com.kavya.petcare.data.models.EligibleVaccinationDto
 import com.kavya.petcare.data.models.GroomingReminderDto
 import com.kavya.petcare.data.models.MealScheduleDto
 import com.kavya.petcare.data.session.SessionManager
 import com.kavya.petcare.notifications.AccountNotificationManager
+import com.kavya.petcare.notifications.CategoryReminderCacheStore
+import com.kavya.petcare.notifications.CategoryReminderReceiver
+import com.kavya.petcare.notifications.CategoryReminderScheduler
 import com.kavya.petcare.notifications.FeedingScheduleStore
 import com.kavya.petcare.notifications.GroomingNotificationScheduler
 import com.kavya.petcare.notifications.GroomingReminderReceiver
@@ -253,5 +259,266 @@ class AccountReminderNotificationTest {
         val prefsMeal = context.getSharedPreferences("petcare_scheduled_meal_alarms", Context.MODE_PRIVATE)
         val trackedMeal = prefsMeal.getStringSet("meal_alarm_keys", emptySet()) ?: emptySet()
         assertTrue("No meal alarms should be scheduled on boot when logged out", trackedMeal.isEmpty())
+    }
+
+    @Test
+    fun testPetOwnershipAndMissingUserIdSuppression() {
+        val userBId = 402
+        val petAId = 901
+        val petBId = 902
+
+        // Log in User B who ONLY owns petBId
+        session.saveAuthSession("token_b", userBId, "User B", "user_b@test.com", activePetId = petBId)
+        session.setOwnedPetIds(userBId, setOf(petBId))
+
+        // 1. Attempt to schedule a reminder for unowned petAId under User B -> must be rejected
+        val forgedGrooming = GroomingReminderDto(
+            id = 801,
+            userId = userBId,
+            petId = petAId,
+            petName = "ForeignPet",
+            petSpecies = "Dog",
+            activity = "Bathing",
+            reminderDate = "2027-03-01",
+            reminderTime = "10:00 AM",
+            notificationEnabled = true,
+            status = "Scheduled"
+        )
+        GroomingNotificationScheduler.scheduleReminder(context, forgedGrooming, userBId)
+        val groomingIntent = Intent(context, GroomingReminderReceiver::class.java).apply {
+            action = GroomingNotificationScheduler.ACTION_GROOMING_REMINDER
+        }
+        val piForged = PendingIntent.getBroadcast(
+            context,
+            GroomingNotificationScheduler.getRequestCode(801),
+            groomingIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        assertNull("Unowned pet grooming reminder must NOT be scheduled", piForged)
+
+        // 2. Attempt to schedule a meal for unowned petAId under User B -> must be rejected
+        val forgedMeal = MealScheduleDto(
+            id = 802,
+            petId = petAId,
+            mealName = "Dinner",
+            scheduledTime = "07:00 PM",
+            foodName = "Kibble",
+            foodQuantity = "1 cup",
+            calories = 250,
+            isReminderEnabled = 1
+        )
+        MealNotificationScheduler.scheduleMealReminder(context, forgedMeal, "ForeignPet", petAId, userBId)
+        val mealIntent = Intent(context, MealReminderReceiver::class.java).apply {
+            action = MealNotificationScheduler.ACTION_MEAL_REMINDER
+        }
+        val piMealForged = PendingIntent.getBroadcast(
+            context,
+            MealNotificationScheduler.getRequestCode(petAId, 802),
+            mealIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        assertNull("Unowned pet meal reminder must NOT be scheduled", piMealForged)
+
+        // 3. Fire MealReminderReceiver without EXTRA_USER_ID (legacy unauthenticated intent) -> must NOT re-arm
+        val mealReceiver = MealReminderReceiver()
+        val legacyMealIntent = Intent(context, MealReminderReceiver::class.java).apply {
+            action = MealNotificationScheduler.ACTION_MEAL_REMINDER
+            putExtra(MealNotificationScheduler.EXTRA_SCHEDULE_ID, 803)
+            putExtra(MealNotificationScheduler.EXTRA_PET_ID, petBId)
+            putExtra(MealNotificationScheduler.EXTRA_PET_NAME, "Luna")
+            putExtra(MealNotificationScheduler.EXTRA_MEAL_NAME, "Breakfast")
+            putExtra(MealNotificationScheduler.EXTRA_SCHEDULED_TIME, "08:00 AM")
+        }
+        mealReceiver.onReceive(context, legacyMealIntent)
+        val piLegacy = PendingIntent.getBroadcast(
+            context,
+            MealNotificationScheduler.getRequestCode(petBId, 803),
+            mealIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        assertNull("Legacy alarm missing EXTRA_USER_ID must NOT re-arm", piLegacy)
+    }
+
+    @Test
+    fun testSessionGenerationAndCacheWipeAcrossAccountSwitch() {
+        val userAId = 501
+        val userBId = 502
+
+        session.saveAuthSession("token_a", userAId, "User A", "user_a@test.com", activePetId = 51)
+        val genA = session.getSessionGeneration()
+        FeedingScheduleStore.saveSchedules(
+            context,
+            51,
+            listOf(MealScheduleDto(id = 901, petId = 51, mealName = "Lunch", scheduledTime = "12:00 PM", calories = 200, isReminderEnabled = 1)),
+            "Buddy"
+        )
+        assertFalse(FeedingScheduleStore.getSchedules(context, 51).isEmpty())
+
+        // Simulate 401 session expiration clearing session BEFORE cache clear runs
+        session.clearSession()
+        val genCleared = session.getSessionGeneration()
+        assertTrue("Session generation must increment on clearSession", genCleared > genA)
+
+        AccountNotificationManager.cancelAllScheduledNotifications(context)
+
+        // Log in as User B and verify User A cache was wiped even after prior clearSession
+        session.saveAuthSession("token_b", userBId, "User B", "user_b@test.com", activePetId = 52)
+        val genB = session.getSessionGeneration()
+        assertTrue("Session generation must increment on new login", genB > genCleared)
+        assertTrue("User B must see 0 meal schedules for Pet 51", FeedingScheduleStore.getSchedules(context, 51).isEmpty())
+    }
+
+    @Test
+    fun testCategoryReminderSchedulingCancellationAndAccountIsolation() {
+        val userAId = 601
+        val userBId = 602
+        val petA1 = 61
+        val petA2 = 62
+        val petB1 = 63
+
+        // Format future date (2 days from now) so alarms always register cleanly
+        val cal = java.util.Calendar.getInstance().apply { add(java.util.Calendar.DAY_OF_YEAR, 2) }
+        val futureDate = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(cal.time)
+
+        // 1. User A logs in with 2 pets and all 3 categories enabled
+        session.saveAuthSession("token_a", userAId, "User A", "user_a@test.com", activePetId = petA1)
+        session.setOwnedPetIds(userAId, setOf(petA1, petA2))
+        session.saveNotificationPreferences(vaccination = true, medication = true, appointments = true)
+
+        val vax = EligibleVaccinationDto(
+            vaccineId = 11,
+            userId = userAId,
+            petId = petA1,
+            petName = "Shero",
+            petSpecies = "Dog",
+            vaccineName = "Rabies",
+            vaccinationDate = "2025-12-01",
+            nextDueDate = futureDate,
+            daysUntilDue = 2,
+            status = "DUE SOON"
+        )
+        val med = EligibleMedicationDto(
+            id = 22,
+            petId = petA2,
+            userId = userAId,
+            petName = "Coco",
+            petSpecies = "Cat",
+            medicineName = "Amoxicillin",
+            dosage = "1 tablet",
+            frequency = "Daily",
+            scheduledTime = "09:00 AM",
+            startDate = "2026-12-01",
+            isActive = true
+        )
+        val apptScheduled = EligibleAppointmentDto(
+            id = 33,
+            source = "vet_appointment",
+            petId = petA1,
+            userId = userAId,
+            petName = "Shero",
+            petSpecies = "Dog",
+            appointmentType = "Veterinary Appointment",
+            title = "Annual Checkup",
+            appointmentDate = futureDate,
+            appointmentTime = "10:00 AM",
+            status = "Scheduled"
+        )
+        val apptCancelled = apptScheduled.copy(id = 34, status = "Cancelled", title = "Cancelled Checkup")
+
+        CategoryReminderCacheStore.saveVaccinations(context, listOf(vax))
+        CategoryReminderCacheStore.saveMedications(context, listOf(med))
+        CategoryReminderCacheStore.saveAppointments(context, listOf(apptScheduled, apptCancelled))
+
+        CategoryReminderScheduler.rescheduleVaccinations(context, listOf(vax), userAId)
+        CategoryReminderScheduler.rescheduleMedications(context, listOf(med), userAId)
+        CategoryReminderScheduler.rescheduleAppointments(context, listOf(apptScheduled, apptCancelled), userAId)
+
+        val catIntent = Intent(context, CategoryReminderReceiver::class.java).apply {
+            action = CategoryReminderScheduler.ACTION_CATEGORY_REMINDER
+        }
+        val piVax = PendingIntent.getBroadcast(
+            context,
+            CategoryReminderScheduler.getRequestCode(userAId, CategoryReminderScheduler.CAT_VACCINATION, 11, "vaccine"),
+            catIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        val piMed = PendingIntent.getBroadcast(
+            context,
+            CategoryReminderScheduler.getRequestCode(userAId, CategoryReminderScheduler.CAT_MEDICATION, 22, "medication"),
+            catIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        val piAppt = PendingIntent.getBroadcast(
+            context,
+            CategoryReminderScheduler.getRequestCode(userAId, CategoryReminderScheduler.CAT_APPOINTMENTS, 33, "vet_appointment"),
+            catIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        val piCancelled = PendingIntent.getBroadcast(
+            context,
+            CategoryReminderScheduler.getRequestCode(userAId, CategoryReminderScheduler.CAT_APPOINTMENTS, 34, "vet_appointment"),
+            catIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        assertNotNull("Vaccination reminder alarm should be scheduled", piVax)
+        assertNotNull("Medication reminder alarm should be scheduled for Pet 2", piMed)
+        assertNotNull("Scheduled appointment alarm should be scheduled", piAppt)
+        assertNull("Cancelled appointment must NOT be scheduled", piCancelled)
+
+        // 2. Disable ONLY Vaccination category -> Vaccination alarm cancelled, Medication & Appointment stay active
+        session.saveNotificationPreferences(vaccination = false, medication = true, appointments = true)
+        CategoryReminderScheduler.cancelCategory(context, CategoryReminderScheduler.CAT_VACCINATION)
+        val piVaxAfterDisable = PendingIntent.getBroadcast(
+            context,
+            CategoryReminderScheduler.getRequestCode(userAId, CategoryReminderScheduler.CAT_VACCINATION, 11, "vaccine"),
+            catIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        val piMedStillActive = PendingIntent.getBroadcast(
+            context,
+            CategoryReminderScheduler.getRequestCode(userAId, CategoryReminderScheduler.CAT_MEDICATION, 22, "medication"),
+            catIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        assertNull("Vaccination alarm must be cancelled when switch turned OFF", piVaxAfterDisable)
+        assertNotNull("Medication alarm must remain active when only Vaccination disabled", piMedStillActive)
+
+        // 3. Delete Pet A2 -> Pet A2's Medication alarm cancelled while Pet A1's Appointment stays active
+        CategoryReminderScheduler.cancelAllForPet(context, petA2)
+        val piMedAfterPetDelete = PendingIntent.getBroadcast(
+            context,
+            CategoryReminderScheduler.getRequestCode(userAId, CategoryReminderScheduler.CAT_MEDICATION, 22, "medication"),
+            catIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        assertNull("Deleted pet's medication alarm must be cancelled", piMedAfterPetDelete)
+
+        // 4. Logout User A -> ALL alarms & caches cleared; User B logs in with 0 records
+        AccountNotificationManager.cancelAllScheduledNotifications(context)
+        session.clearSession()
+        val piApptAfterLogout = PendingIntent.getBroadcast(
+            context,
+            CategoryReminderScheduler.getRequestCode(userAId, CategoryReminderScheduler.CAT_APPOINTMENTS, 33, "vet_appointment"),
+            catIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        assertNull("Appointment alarm must be cancelled on logout", piApptAfterLogout)
+
+        session.saveAuthSession("token_b", userBId, "User B", "user_b@test.com", activePetId = petB1)
+        session.setOwnedPetIds(userBId, setOf(petB1))
+        assertTrue("User B must see 0 vaccinations", CategoryReminderCacheStore.getVaccinations(context).isEmpty())
+        assertTrue("User B must see 0 medications", CategoryReminderCacheStore.getMedications(context).isEmpty())
+        assertTrue("User B must see 0 appointments", CategoryReminderCacheStore.getAppointments(context).isEmpty())
+
+        // 5. Empty records under enabled switches schedules 0 alarms
+        CategoryReminderScheduler.rescheduleVaccinations(context, emptyList(), userBId)
+        CategoryReminderScheduler.rescheduleMedications(context, emptyList(), userBId)
+        CategoryReminderScheduler.rescheduleAppointments(context, emptyList(), userBId)
+        val trackedPrefs = context.getSharedPreferences("petcare_scheduled_category_alarms", Context.MODE_PRIVATE)
+        assertTrue(
+            "Empty records must schedule zero alarms",
+            (trackedPrefs.getStringSet("tracked_entries", emptySet()) ?: emptySet()).isEmpty()
+        )
     }
 }

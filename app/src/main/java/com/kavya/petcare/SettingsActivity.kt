@@ -1,5 +1,6 @@
 package com.kavya.petcare
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Base64
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -92,6 +94,7 @@ fun SettingsScreen(
     val allPets by viewModel.allPets.collectAsState()
     val preferences by viewModel.preferences.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val isSavingPrefs by viewModel.isSavingPreferences.collectAsState()
 
     // Dialog & Feedback States
     var showEditProfileDialog by remember { mutableStateOf(false) }
@@ -105,6 +108,38 @@ fun SettingsScreen(
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var showAvatarChooserDialog by remember { mutableStateOf(false) }
     val userAvatarUrl by viewModel.userAvatarUrl.collectAsState()
+    var pendingNotifKey by remember { mutableStateOf<String?>(null) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        val key = pendingNotifKey
+        pendingNotifKey = null
+        if (isGranted && key != null) {
+            viewModel.updatePreferences(mapOf(key to true)) { _, msg ->
+                statusMessage = msg
+            }
+        } else if (!isGranted) {
+            statusMessage = "Notification permission denied. Allow notifications in App Permissions to receive reminder alerts."
+        }
+    }
+
+    fun toggleReminderCategory(prefKey: String, checked: Boolean) {
+        if (checked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                pendingNotifKey = prefKey
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        viewModel.updatePreferences(mapOf(prefKey to checked)) { _, msg ->
+            statusMessage = msg
+        }
+    }
 
     fun uploadUserBitmap(bitmap: Bitmap) {
         val stream = ByteArrayOutputStream()
@@ -792,33 +827,45 @@ fun SettingsScreen(
                 // Section C: Notifications
                 // ================================================================
                 Column {
-                    SettingsSectionHeader(title = "Notifications", icon = Icons.Default.Notifications)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SettingsSectionHeader(title = "Notifications", icon = Icons.Default.Notifications)
+                        if (isSavingPrefs) {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .padding(bottom = 10.dp)
+                                    .size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MintSage
+                            )
+                        }
+                    }
                     PetModernCard(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            SettingSwitchRow(
+                            SettingsNavigationRow(
                                 title = "Vaccination Reminders",
-                                subtitle = "Alerts for upcoming booster shots",
-                                checked = preferences.notifVaccination,
-                                onCheckedChange = { checked ->
-                                    viewModel.updatePreferences(mapOf("notif_vaccination" to checked))
+                                subtitle = "Manage vaccine dates, due status & booster alerts",
+                                onClick = {
+                                    context.startActivity(Intent(context, VaccinationRemindersActivity::class.java))
                                 }
                             )
                             HorizontalDivider(color = BorderSubtle)
-                            SettingSwitchRow(
+                            SettingsNavigationRow(
                                 title = "Medication Reminders",
-                                subtitle = "Daily prescription alerts",
-                                checked = preferences.notifMedication,
-                                onCheckedChange = { checked ->
-                                    viewModel.updatePreferences(mapOf("notif_medication" to checked))
+                                subtitle = "Manage prescriptions, dosages & dose alerts",
+                                onClick = {
+                                    context.startActivity(Intent(context, MedicationRemindersActivity::class.java))
                                 }
                             )
                             HorizontalDivider(color = BorderSubtle)
-                            SettingSwitchRow(
+                            SettingsNavigationRow(
                                 title = "Appointment Reminders",
-                                subtitle = "Vet clinic and grooming bookings",
-                                checked = preferences.notifAppointments,
-                                onCheckedChange = { checked ->
-                                    viewModel.updatePreferences(mapOf("notif_appointments" to checked))
+                                subtitle = "Manage vet visits, clinic info & alert timings",
+                                onClick = {
+                                    context.startActivity(Intent(context, AppointmentRemindersActivity::class.java))
                                 }
                             )
                         }

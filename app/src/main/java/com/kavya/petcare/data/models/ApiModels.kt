@@ -356,6 +356,7 @@ data class SaveReportRequest(
 
 // User Preferences DTO
 data class PreferencesDto(
+    @SerializedName("user_id") val userId: Int = 0,
     @SerializedName("notif_vaccination") val notifVaccination: Boolean = true,
     @SerializedName("notif_medication") val notifMedication: Boolean = true,
     @SerializedName("notif_appointments") val notifAppointments: Boolean = true,
@@ -364,11 +365,122 @@ data class PreferencesDto(
 )
 
 data class UpdatePreferencesRequest(
+    @SerializedName("pet_id") val petId: Int? = null,
     @SerializedName("notif_vaccination") val notifVaccination: Boolean? = null,
     @SerializedName("notif_medication") val notifMedication: Boolean? = null,
     @SerializedName("notif_appointments") val notifAppointments: Boolean? = null,
     @SerializedName("theme_mode") val themeMode: String? = null,
     @SerializedName("font_size") val fontSize: String? = null
+)
+
+// Dynamic Category Reminder DTOs
+data class EligibleVaccinationDto(
+    @SerializedName("vaccine_id") val vaccineId: Int = 0,
+    @SerializedName("user_id") val userId: Int = 0,
+    @SerializedName("pet_id") val petId: Int = 0,
+    @SerializedName("pet_name") val petName: String = "",
+    @SerializedName("pet_species") val petSpecies: String = "",
+    @SerializedName("vaccine_name") val vaccineName: String = "",
+    @SerializedName("vaccination_date") val vaccinationDate: String = "",
+    @SerializedName("next_due_date") val nextDueDate: String = "",
+    @SerializedName("reminder_date") val reminderDate: String? = null,
+    @SerializedName("reminder_time") val reminderTime: String? = null,
+    @SerializedName("batch_number") val batchNumber: String? = null,
+    @SerializedName("clinic_name") val clinicName: String? = null,
+    @SerializedName("notes") val notes: String? = null,
+    @SerializedName("notification_enabled") val notificationEnabled: Boolean = true,
+    @SerializedName("days_until_due") val daysUntilDue: Int = 0,
+    @SerializedName("status") val status: String = "",
+    @SerializedName("reminder_status") val reminderStatus: String = "Upcoming",
+    @SerializedName("due_description") val dueDescription: String = ""
+)
+
+data class EligibleMedicationDto(
+    @SerializedName("id") val id: Int = 0,
+    @SerializedName("pet_id") val petId: Int = 0,
+    @SerializedName("user_id") val userId: Int = 0,
+    @SerializedName("health_record_id") val healthRecordId: Int? = null,
+    @SerializedName("pet_name") val petName: String = "",
+    @SerializedName("pet_species") val petSpecies: String = "",
+    @SerializedName("medicine_name") val medicineName: String = "",
+    @SerializedName("dosage") val dosage: String = "1 dose",
+    @SerializedName("frequency") val frequency: String = "Once Daily",
+    @SerializedName("scheduled_time") val scheduledTime: String = "09:00 AM",
+    @SerializedName("additional_times") val additionalTimes: String? = null,
+    @SerializedName("start_date") val startDate: String = "",
+    @SerializedName("end_date") val endDate: String? = null,
+    @SerializedName("notes") val notes: String? = null,
+    @SerializedName("status") val status: String = "Active",
+    @SerializedName("is_active") val isActive: Boolean = true,
+    @SerializedName("notification_enabled") val notificationEnabled: Boolean = true
+)
+
+data class CreateMedicationRequest(
+    @SerializedName("pet_id") val petId: Int? = null,
+    @SerializedName("medicine_name") val medicineName: String,
+    @SerializedName("dosage") val dosage: String = "1 dose",
+    @SerializedName("frequency") val frequency: String = "Once Daily",
+    @SerializedName("scheduled_time") val scheduledTime: String = "09:00 AM",
+    @SerializedName("additional_times") val additionalTimes: String? = null,
+    @SerializedName("start_date") val startDate: String? = null,
+    @SerializedName("end_date") val endDate: String? = null,
+    @SerializedName("notes") val notes: String? = null,
+    @SerializedName("status") val status: String = "Active",
+    @SerializedName("notification_enabled") val notificationEnabled: Boolean = true
+)
+
+data class UpdateMedicationStatusRequest(
+    @SerializedName("status") val status: String
+)
+
+data class EligibleAppointmentDto(
+    @SerializedName("id") val id: Int = 0,
+    @SerializedName("source") val source: String = "vet_appointment", // "vet_appointment" or "grooming"
+    @SerializedName("pet_id") val petId: Int = 0,
+    @SerializedName("user_id") val userId: Int = 0,
+    @SerializedName("pet_name") val petName: String = "",
+    @SerializedName("pet_species") val petSpecies: String = "",
+    @SerializedName("appointment_type") val appointmentType: String = "Veterinary Appointment",
+    @SerializedName("title") val title: String = "",
+    @SerializedName("clinic_or_vet") val clinicOrVet: String? = null,
+    @SerializedName("clinic_address") val clinicAddress: String? = null,
+    @SerializedName("appointment_date") val appointmentDate: String = "",
+    @SerializedName("appointment_time") val appointmentTime: String = "",
+    @SerializedName("status") val status: String = "Scheduled",
+    @SerializedName("notes") val notes: String? = null,
+    @SerializedName("notification_enabled") val notificationEnabled: Boolean = true,
+    @SerializedName("remind_before_minutes") val remindBeforeMinutes: Int = 60
+)
+
+data class CreateAppointmentRequest(
+    @SerializedName("pet_id") val petId: Int,
+    @SerializedName("appointment_type") val appointmentType: String = "Veterinary Appointment",
+    @SerializedName("title") val title: String,
+    @SerializedName("clinic_or_vet") val clinicOrVet: String? = null,
+    @SerializedName("clinic_address") val clinicAddress: String? = null,
+    @SerializedName("appointment_date") val appointmentDate: String,
+    @SerializedName("appointment_time") val appointmentTime: String,
+    @SerializedName("status") val status: String = "Scheduled",
+    @SerializedName("notes") val notes: String? = null,
+    @SerializedName("notification_enabled") val notificationEnabled: Boolean = true,
+    @SerializedName("remind_before_minutes") val remindBeforeMinutes: Int = 60
+)
+
+data class UpdateAppointmentStatusRequest(
+    @SerializedName("status") val status: String
+)
+
+data class EligibleCategoryResponse<T>(
+    @SerializedName("enabled") val enabled: Boolean = true,
+    @SerializedName("items") val items: List<T> = emptyList()
+)
+
+data class AllEligibleRemindersDto(
+    @SerializedName("user_id") val userId: Int = 0,
+    @SerializedName("preferences") val preferences: PreferencesDto = PreferencesDto(),
+    @SerializedName("vaccinations") val vaccinations: List<EligibleVaccinationDto> = emptyList(),
+    @SerializedName("medications") val medications: List<EligibleMedicationDto> = emptyList(),
+    @SerializedName("appointments") val appointments: List<EligibleAppointmentDto> = emptyList()
 )
 
 data class UpdateProfileRequest(
@@ -428,7 +540,10 @@ data class CreateHealthRecordRequest(
     @SerializedName("severity") val severity: String = "Normal",
     @SerializedName("recorded_date") val recordedDate: String,
     @SerializedName("vet_name") val vetName: String? = null,
-    @SerializedName("notes") val notes: String? = null
+    @SerializedName("notes") val notes: String? = null,
+    @SerializedName("dosage") val dosage: String? = null,
+    @SerializedName("scheduled_time") val scheduledTime: String? = null,
+    @SerializedName("frequency") val frequency: String? = null
 )
 
 data class HealthScoreFactorDto(
@@ -455,10 +570,14 @@ data class PetVaccinationDto(
     @SerializedName("vaccine_name") val vaccineName: String = "",
     @SerializedName("vaccination_date") val vaccinationDate: String = "",
     @SerializedName("next_due_date") val nextDueDate: String = "",
+    @SerializedName("reminder_date") val reminderDate: String? = null,
+    @SerializedName("reminder_time") val reminderTime: String? = null,
     @SerializedName("batch_number") val batchNumber: String? = null,
     @SerializedName("clinic_name") val clinicName: String? = null,
     @SerializedName("notes") val notes: String? = null,
+    @SerializedName("notification_enabled") val notificationEnabled: Boolean = true,
     @SerializedName("status") val status: String = "UP TO DATE", // UP TO DATE, DUE SOON, OVERDUE
+    @SerializedName("reminder_status") val reminderStatus: String = "Upcoming",
     @SerializedName("days_until_due") val daysUntilDue: Int = 0,
     @SerializedName("due_description") val dueDescription: String = "",
     @SerializedName("created_at") val createdAt: String? = null,
@@ -466,12 +585,16 @@ data class PetVaccinationDto(
 )
 
 data class CreateVaccinationRequest(
+    @SerializedName("pet_id") val petId: Int? = null,
     @SerializedName("vaccine_name") val vaccineName: String,
     @SerializedName("vaccination_date") val vaccinationDate: String,
     @SerializedName("next_due_date") val nextDueDate: String,
+    @SerializedName("reminder_date") val reminderDate: String? = null,
+    @SerializedName("reminder_time") val reminderTime: String? = null,
     @SerializedName("batch_number") val batchNumber: String? = null,
     @SerializedName("clinic_name") val clinicName: String? = null,
-    @SerializedName("notes") val notes: String? = null
+    @SerializedName("notes") val notes: String? = null,
+    @SerializedName("notification_enabled") val notificationEnabled: Boolean = true
 )
 
 data class VaccinationOverviewDto(

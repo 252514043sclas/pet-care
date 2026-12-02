@@ -25,13 +25,13 @@ class DietController {
     }
 
     private function resolvePetId(PDO $pdo, array $currentUser, array $input): ?int {
-        if (!empty($input['pet_id'])) {
+        if (isset($input['pet_id']) && is_numeric($input['pet_id']) && (int)$input['pet_id'] > 0) {
+            $requestedPetId = (int)$input['pet_id'];
             $check = $pdo->prepare('SELECT id FROM pets WHERE id = :id AND user_id = :user_id LIMIT 1');
-            $check->execute([':id' => (int)$input['pet_id'], ':user_id' => $currentUser['id']]);
+            $check->execute([':id' => $requestedPetId, ':user_id' => $currentUser['id']]);
             $row = $check->fetch(PDO::FETCH_ASSOC);
-            if ($row) {
-                return (int)$row['id'];
-            }
+            // Explicitly provided pet_id must belong to the authenticated user; never fall back to another pet
+            return $row ? (int)$row['id'] : null;
         }
         return $this->getActivePetId($pdo, (int)$currentUser['id']);
     }
@@ -49,8 +49,13 @@ class DietController {
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             $consumed = (int)($row['total'] ?? 0);
 
-            $targetStmt = $pdo->prepare('SELECT COALESCE(SUM(calories), 0) as target_total FROM meal_schedules WHERE pet_id = :pet_id');
-            $targetStmt->execute([':pet_id' => $petId]);
+            $targetStmt = $pdo->prepare(
+                'SELECT COALESCE(SUM(m.calories), 0) as target_total
+                 FROM meal_schedules m
+                 INNER JOIN pets p ON m.pet_id = p.id
+                 WHERE m.pet_id = :pet_id AND p.user_id = :user_id'
+            );
+            $targetStmt->execute([':pet_id' => $petId, ':user_id' => $currentUser['id']]);
             $targetRow = $targetStmt->fetch(PDO::FETCH_ASSOC);
             $target = (int)($targetRow['target_total'] ?? 0);
         }
@@ -88,8 +93,13 @@ class DietController {
 
         $schedules = [];
         if ($petId) {
-            $stmt = $pdo->prepare("SELECT * FROM meal_schedules WHERE pet_id = :pet_id ORDER BY FIELD(meal_name, 'Breakfast', 'Lunch', 'Evening Snacks', 'Dinner'), id ASC");
-            $stmt->execute([':pet_id' => $petId]);
+            $stmt = $pdo->prepare(
+                "SELECT m.* FROM meal_schedules m
+                 INNER JOIN pets p ON m.pet_id = p.id
+                 WHERE m.pet_id = :pet_id AND p.user_id = :user_id
+                 ORDER BY FIELD(m.meal_name, 'Breakfast', 'Lunch', 'Evening Snacks', 'Dinner'), m.id ASC"
+            );
+            $stmt->execute([':pet_id' => $petId, ':user_id' => $currentUser['id']]);
             $schedules = $stmt->fetchAll(PDO::FETCH_ASSOC);
         }
 

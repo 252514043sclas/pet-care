@@ -324,6 +324,7 @@ class PetHealthScoringService {
 
         if ($dueDate === '') {
             $vac['status'] = 'UP TO DATE';
+            $vac['reminder_status'] = 'Upcoming';
             $vac['days_until_due'] = 0;
             $vac['due_description'] = 'No due date specified';
             return $vac;
@@ -337,12 +338,15 @@ class PetHealthScoringService {
 
         if ($diffDays < 0) {
             $vac['status'] = 'OVERDUE';
+            $vac['reminder_status'] = 'Overdue';
             $vac['due_description'] = abs($diffDays) . ' days overdue';
         } elseif ($diffDays <= 30) {
             $vac['status'] = 'DUE SOON';
+            $vac['reminder_status'] = 'Due Soon';
             $vac['due_description'] = $diffDays === 0 ? 'Due today' : "Due in {$diffDays} days";
         } else {
             $vac['status'] = 'UP TO DATE';
+            $vac['reminder_status'] = 'Upcoming';
             $vac['due_description'] = "Valid for {$diffDays} days";
         }
 

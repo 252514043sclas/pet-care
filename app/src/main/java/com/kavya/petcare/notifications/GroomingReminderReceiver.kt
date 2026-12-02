@@ -39,9 +39,9 @@ class GroomingReminderReceiver : BroadcastReceiver() {
             return
         }
 
-        // 1. Session & Account Ownership Validation
+        // 1. Strict Session, User, and Pet Ownership Validation
         val session = com.kavya.petcare.data.session.SessionManager.getInstance(context)
-        if (!session.isLoggedIn()) {
+        if (!session.isLoggedIn() || session.getUserId() <= 0) {
             Log.w(TAG, "Suppressed grooming notification: User is logged out. Cancelling alarm $reminderId.")
             GroomingNotificationScheduler.cancelReminder(context, reminderId)
             return
@@ -49,18 +49,30 @@ class GroomingReminderReceiver : BroadcastReceiver() {
 
         val currentUserId = session.getUserId()
         val reminderUserId = intent.getIntExtra(GroomingNotificationScheduler.EXTRA_USER_ID, -1)
-        if (reminderUserId != -1 && reminderUserId != currentUserId) {
-            Log.w(TAG, "Suppressed grooming notification: Reminder belongs to user $reminderUserId, but active user is $currentUserId. Cancelling alarm $reminderId.")
+        if (reminderUserId <= 0 || reminderUserId != currentUserId) {
+            Log.w(TAG, "Suppressed grooming notification: Reminder user ($reminderUserId) does not match active user ($currentUserId). Cancelling alarm $reminderId.")
             GroomingNotificationScheduler.cancelReminder(context, reminderId)
             return
         }
 
-        // Verify if reminder is still enabled and not completed in local cache
+        if (petId <= 0 || !session.isPetOwnedByCurrentUser(petId)) {
+            Log.w(TAG, "Suppressed grooming notification: Pet $petId is not owned by active user $currentUserId. Cancelling alarm $reminderId.")
+            GroomingNotificationScheduler.cancelReminder(context, reminderId)
+            return
+        }
+
+        if (!session.isAppointmentNotifEnabled()) {
+            Log.d(TAG, "Suppressed grooming notification: Appointment reminders disabled.")
+            GroomingNotificationScheduler.cancelReminder(context, reminderId)
+            return
+        }
+
+        // Verify if reminder is still enabled and not completed/cancelled in local cache
         val cached = GroomingCacheStore.getReminders(context)
         val currentReminder = cached.find { it.id == reminderId }
         if (currentReminder != null) {
-            if (!currentReminder.notificationEnabled || currentReminder.isCompleted) {
-                Log.d(TAG, "Reminder $reminderId is disabled or completed, skipping notification")
+            if (!currentReminder.notificationEnabled || currentReminder.isCompleted || currentReminder.status.equals("Cancelled", ignoreCase = true)) {
+                Log.d(TAG, "Reminder $reminderId is disabled, completed, or cancelled, skipping notification")
                 return
             }
         }
