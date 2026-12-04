@@ -935,7 +935,7 @@ fun WelcomeEmptyView(
             Spacer(Modifier.height(8.dp))
 
             Text(
-                text = "Ask any questions about ${petName}'s diet, health, symptoms, or care in simple English.",
+                text = "Ask any questions about ${petName}'s diet, health, symptoms, or care in English, Tamil, or Tanglish.",
                 fontSize = 13.sp,
                 color = TextSecondary,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
@@ -1001,21 +1001,27 @@ fun ChatMessageBubble(
                         Spacer(Modifier.height(10.dp))
                     }
 
+                    val isLegacyBilingual = msg.message.contains("**English Answer:**") ||
+                        msg.message.contains("**தமிழ் பதில்:**") ||
+                        msg.message.contains("**English Explanation:**") ||
+                        msg.message.contains("**தமிழ் விளக்கம்:**")
+                    val isTamilMessage = !isLegacyBilingual && msg.message.any { it in '\u0B80'..'\u0BFF' }
+
                     // Structured Multimodal Vision Card
                     if (msg.analysisMetadata != null) {
-                        VisionAnalysisCard(meta = msg.analysisMetadata)
+                        VisionAnalysisCard(meta = msg.analysisMetadata, isTamil = isTamilMessage)
                         Spacer(Modifier.height(8.dp))
                     }
 
                     // Message text
-                    if (!isUser && (msg.message.contains("**English Answer:**") || msg.message.contains("**தமிழ் பதில்:**") || msg.message.contains("**English Explanation:**") || msg.message.contains("**தமிழ் விளக்கம்:**"))) {
+                    if (!isUser && isLegacyBilingual) {
                         BilingualChatMessageContent(text = msg.message)
                     } else {
                         Text(
                             text = msg.message,
                             color = if (isUser) Color.White else TextPrimary,
                             fontSize = 14.sp,
-                            lineHeight = 21.sp
+                            lineHeight = if (isTamilMessage) 23.sp else 21.sp
                         )
                     }
 
@@ -1152,7 +1158,10 @@ fun BilingualChatMessageContent(text: String) {
 }
 
 @Composable
-fun VisionAnalysisCard(meta: VisionMetadataDto) {
+fun VisionAnalysisCard(
+    meta: VisionMetadataDto,
+    isTamil: Boolean = false
+) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
@@ -1166,18 +1175,18 @@ fun VisionAnalysisCard(meta: VisionMetadataDto) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Qwen3-VL Vision Clinical Triage",
+                    text = if (isTamil) "Qwen3-VL மருத்துவப் பார்வை ஆய்வு" else "Qwen3-VL Vision Clinical Triage",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = EmeraldDark
                 )
 
                 // Severity Tag
-                val severity = meta.severity ?: "Moderate"
+                val severity = meta.severity ?: if (isTamil) "நடுத்தரம்" else "Moderate"
                 val (tagColor, tagBg) = when {
-                    severity.contains("Emergency", ignoreCase = true) -> AlertRose to AlertRoseSoft
-                    severity.contains("High", ignoreCase = true) -> Color(0xFFEA580C) to Color(0xFFFFEDD5)
-                    severity.contains("Low", ignoreCase = true) -> Color(0xFF16A34A) to Color(0xFFDCFCE7)
+                    severity.contains("Emergency", ignoreCase = true) || severity.contains("அவசர") -> AlertRose to AlertRoseSoft
+                    severity.contains("High", ignoreCase = true) || severity.contains("அதிக") -> Color(0xFFEA580C) to Color(0xFFFFEDD5)
+                    severity.contains("Low", ignoreCase = true) || severity.contains("குறைந்த") -> Color(0xFF16A34A) to Color(0xFFDCFCE7)
                     else -> Color(0xFFD97706) to Color(0xFFFEF3C7)
                 }
 
@@ -1193,19 +1202,24 @@ fun VisionAnalysisCard(meta: VisionMetadataDto) {
             }
 
             if (!meta.petType.isNullOrBlank()) {
-                Text("• Pet Type: ${meta.petType}", fontSize = 12.sp, color = TextPrimary)
+                val label = if (isTamil) "செல்லப்பிராணி வகை" else "Pet Type"
+                Text("• $label: ${meta.petType}", fontSize = 12.sp, color = TextPrimary)
             }
             if (!meta.observations.isNullOrBlank()) {
-                Text("• Observations: ${meta.observations}", fontSize = 12.sp, color = TextPrimary)
+                val label = if (isTamil) "காணப்படும் அறிகுறிகள்" else "Observations"
+                Text("• $label: ${meta.observations}", fontSize = 12.sp, color = TextPrimary)
             }
             if (!meta.possibleConditions.isNullOrBlank()) {
-                Text("• Potential Conditions: ${meta.possibleConditions}", fontSize = 12.sp, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                val label = if (isTamil) "சாத்தியமான காரணங்கள்" else "Potential Conditions"
+                Text("• $label: ${meta.possibleConditions}", fontSize = 12.sp, color = TextPrimary, fontWeight = FontWeight.SemiBold)
             }
             if (!meta.recommendedCare.isNullOrBlank()) {
-                Text("• First Aid / Home Comfort: ${meta.recommendedCare}", fontSize = 12.sp, color = TextSecondary)
+                val label = if (isTamil) "வீட்டுப் பராமரிப்பு" else "First Aid / Home Comfort"
+                Text("• $label: ${meta.recommendedCare}", fontSize = 12.sp, color = TextSecondary)
             }
             if (!meta.vetRecommendation.isNullOrBlank()) {
-                Text("• When to visit vet: ${meta.vetRecommendation}", fontSize = 12.sp, color = AlertRose, fontWeight = FontWeight.SemiBold)
+                val label = if (isTamil) "மருத்துவர் ஆலோசனை" else "When to visit vet"
+                Text("• $label: ${meta.vetRecommendation}", fontSize = 12.sp, color = AlertRose, fontWeight = FontWeight.SemiBold)
             }
         }
     }

@@ -280,7 +280,7 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
         _messages.value = _messages.value + tempUserMsg
 
         _isLoading.value = true
-        _streamingStatusMessage.value = "Understanding your question..."
+        _streamingStatusMessage.value = initialStatus("understand")
         _streamingPartialText.value = ""
         _errorMessage.value = null
 
@@ -308,12 +308,11 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
                     _streamingPartialText.value = ""
                     _isLoading.value = false
 
-                    if (_activeConversation.value == null && response.conversationId != null) {
-                        _activeConversation.value = ChatConversationDto(
-                            id = response.conversationId,
-                            title = response.conversationTitle ?: "Pet Consultation"
-                        )
-                    }
+                    syncConversationSession(
+                        conversationId = response.conversationId,
+                        title = response.conversationTitle ?: "Pet Consultation",
+                        language = response.language
+                    )
                     loadConversations()
                 },
                 onFailure = { err ->
@@ -344,7 +343,7 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
 
         clearSelectedImage()
         _isLoading.value = true
-        _streamingStatusMessage.value = "Examining the uploaded image..."
+        _streamingStatusMessage.value = initialStatus("image")
         _streamingPartialText.value = ""
         _errorMessage.value = null
 
@@ -373,12 +372,11 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
                     _streamingPartialText.value = ""
                     _isLoading.value = false
 
-                    if (_activeConversation.value == null && response.conversationId != null) {
-                        _activeConversation.value = ChatConversationDto(
-                            id = response.conversationId,
-                            title = response.conversationTitle ?: "Photo Health Analysis"
-                        )
-                    }
+                    syncConversationSession(
+                        conversationId = response.conversationId,
+                        title = response.conversationTitle ?: "Photo Health Analysis",
+                        language = response.language
+                    )
                     loadConversations()
                 },
                 onFailure = { err ->
@@ -418,7 +416,7 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
 
         clearSelectedVideo()
         _isLoading.value = true
-        _streamingStatusMessage.value = "Analyzing extracted video frames..."
+        _streamingStatusMessage.value = initialStatus("video")
         _streamingPartialText.value = ""
         _errorMessage.value = null
 
@@ -450,12 +448,11 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
                     _streamingPartialText.value = ""
                     _isLoading.value = false
 
-                    if (_activeConversation.value == null && response.conversationId != null) {
-                        _activeConversation.value = ChatConversationDto(
-                            id = response.conversationId,
-                            title = response.conversationTitle ?: "Video Health Analysis"
-                        )
-                    }
+                    syncConversationSession(
+                        conversationId = response.conversationId,
+                        title = response.conversationTitle ?: "Video Health Analysis",
+                        language = response.language
+                    )
                     loadConversations()
                 },
                 onFailure = { err ->
@@ -466,6 +463,30 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
                     lastFailedAction = { sendVideoMessage(frames, prompt) }
                 }
             )
+        }
+    }
+
+    private fun initialStatus(kind: String): String {
+        val isTa = _activeConversation.value?.language == "ta"
+        return when (kind) {
+            "image" -> if (isTa) "படத்தை கவனமாக ஆய்வு செய்கிறேன்..." else "Examining the uploaded image..."
+            "video" -> if (isTa) "வீடியோ காட்சிகளை ஆய்வு செய்கிறேன்..." else "Analyzing extracted video frames..."
+            else -> if (isTa) "உங்கள் கேள்வியைப் புரிந்துகொள்கிறேன்..." else "Understanding your question..."
+        }
+    }
+
+    private fun syncConversationSession(conversationId: Int?, title: String, language: String?) {
+        val cid = conversationId ?: return
+        val existing = _activeConversation.value
+        val resolvedLang = language ?: existing?.language ?: "en"
+        _activeConversation.value = if (existing == null || existing.id != cid) {
+            ChatConversationDto(
+                id = cid,
+                title = title,
+                language = resolvedLang
+            )
+        } else {
+            existing.copy(language = resolvedLang)
         }
     }
 

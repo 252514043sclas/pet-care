@@ -188,21 +188,31 @@ class ChatController {
      * Conversational pet-care chat with optional web-search augmentation
      */
     /**
-     * Resolve an existing user-owned conversation or create a new one.
+     * Resolve an existing user-owned conversation (preserving or immediately switching language)
+     * or create a new conversation with the detected language.
      */
-    private function resolveOrCreateConversation(PDO $pdo, int $userId, ?int $petId, ?int $conversationId, string $titleSeed, string $lang = 'en'): array {
-        $convTitle = 'Pet Consultation';
+    private function resolveOrCreateConversation(
+        PDO $pdo,
+        int $userId,
+        ?int $petId,
+        ?int $conversationId,
+        string $titleSeed,
+        string $languageProbeText
+    ): array {
         if ($conversationId !== null) {
-            $checkStmt = $pdo->prepare('SELECT id, title FROM chat_conversations WHERE id = :cid AND user_id = :uid');
+            $checkStmt = $pdo->prepare('SELECT id, title, language FROM chat_conversations WHERE id = :cid AND user_id = :uid');
             $checkStmt->execute([':cid' => $conversationId, ':uid' => $userId]);
             $conv = $checkStmt->fetch(PDO::FETCH_ASSOC);
             if ($conv) {
-                $updConv = $pdo->prepare('UPDATE chat_conversations SET updated_at = NOW() WHERE id = :cid');
-                $updConv->execute([':cid' => $conversationId]);
-                return ['id' => (int)$conv['id'], 'title' => $conv['title']];
+                $existingLang = ($conv['language'] ?? 'en') === 'ta' ? 'ta' : 'en';
+                $targetLang = $this->detectLanguageMode($languageProbeText, $existingLang);
+                $updConv = $pdo->prepare('UPDATE chat_conversations SET updated_at = NOW(), language = :lang WHERE id = :cid');
+                $updConv->execute([':lang' => $targetLang, ':cid' => $conversationId]);
+                return ['id' => (int)$conv['id'], 'title' => $conv['title'], 'language' => $targetLang];
             }
         }
 
+        $targetLang = $this->detectLanguageMode($languageProbeText, 'en');
         $convTitle = $this->generateConversationTitle($titleSeed);
         $createConvStmt = $pdo->prepare('
             INSERT INTO chat_conversations (user_id, pet_id, title, language, created_at, updated_at)
@@ -212,20 +222,20 @@ class ChatController {
             ':uid' => $userId,
             ':pid' => $petId,
             ':title' => $convTitle,
-            ':lang' => $lang
+            ':lang' => $targetLang
         ]);
-        return ['id' => (int)$pdo->lastInsertId(), 'title' => $convTitle];
+        return ['id' => (int)$pdo->lastInsertId(), 'title' => $convTitle, 'language' => $targetLang];
     }
 
     /**
-     * Trims previous bilingual turns to compact English-only summaries for fast Ollama context windows.
+     * Trims previous turns to compact plain-text summaries for fast Ollama context windows.
      */
     private function buildCompactModelHistory(array $history, int $maxTurns = 4): array {
         $recent = count($history) > $maxTurns ? array_slice($history, -$maxTurns) : $history;
         $compact = [];
         foreach ($recent as $h) {
             $msg = (string)$h['message'];
-            // Strip Tamil section from assistant history so Ollama stays fast and focused in English
+            // Strip legacy bilingual headers if reading older chat history rows
             foreach (['**தமிழ் பதில்:**', '**தமிழ் விளக்கம்:**'] as $marker) {
                 $pos = mb_strpos($msg, $marker);
                 if ($pos !== false) {
@@ -248,25 +258,81 @@ class ChatController {
     }
 
     /**
-     * Wraps clean English output with accurate Tamil translation into the mandatory bilingual response.
+     * Finalizes the AI answer strictly in the single requested/detected language (no dual bilingual blocks).
      */
-    private function formatBilingualResponse(string $aiContent, string $langMode = 'bilingual'): string {
+    private function finalizeSingleLanguageResponse(string $aiContent, string $targetLang): string {
         $aiContent = preg_replace('/^I\'m a pet care assistant[^\n.]*[.\n]*/i', '', $aiContent);
         $cleanEn = trim(str_replace(
             ['**English Answer:**', '**English Explanation:**', '**தமிழ் பதில்:**', '**தமிழ் விளக்கம்:**'],
             '',
             $aiContent
         ));
+        $cleanEn = OllamaService::deduplicateResponse($cleanEn);
 
-        if ($langMode === 'ta_meaning') {
-            $tamilExplanation = $this->translationService->englishToTamil($cleanEn);
-            $combined = "**English Explanation:**\n\n" . $cleanEn . "\n\n**தமிழ் விளக்கம்:**\n\n" . $tamilExplanation;
-        } else {
-            $tamilAnswer = $this->translationService->englishToTamil($cleanEn);
-            $combined = "**English Answer:**\n\n" . $cleanEn . "\n\n**தமிழ் பதில்:**\n\n" . $tamilAnswer;
+        if ($targetLang === 'ta') {
+            $tamilOnly = $this->translationService->englishToTamil($cleanEn);
+            return OllamaService::deduplicateResponse($tamilOnly);
         }
 
-        return OllamaService::deduplicateResponse($combined);
+        return $cleanEn;
+    }
+
+    private function translateVisionMetaIfNeeded(?array $meta, string $targetLang): ?array {
+        if ($meta === null || $targetLang !== 'ta') {
+            return $meta;
+        }
+        $translated = $this->translationService->translateFields([
+            'pet_type' => (string)($meta['pet_type'] ?? ''),
+            'observations' => (string)($meta['observations'] ?? ''),
+            'possible_conditions' => (string)($meta['possible_conditions'] ?? ''),
+            'severity' => (string)($meta['severity'] ?? ''),
+            'recommended_care' => (string)($meta['recommended_care'] ?? ''),
+            'vet_recommendation' => (string)($meta['vet_recommendation'] ?? '')
+        ], 'en', 'ta');
+
+        $meta['pet_type'] = $translated['pet_type'];
+        $meta['observations'] = $translated['observations'];
+        $meta['possible_conditions'] = $translated['possible_conditions'];
+        $meta['severity'] = $translated['severity'];
+        $meta['confidence'] = 'பார்வை அடிப்படையிலான ஆரம்ப மதிப்பீடு';
+        $meta['recommended_care'] = $translated['recommended_care'];
+        $meta['vet_recommendation'] = $translated['vet_recommendation'];
+        return $meta;
+    }
+
+    private function statusMessage(string $key, string $targetLang, array $petContext = []): string {
+        $petName = !empty($petContext['name']) ? $petContext['name'] : 'your pet';
+        if ($targetLang === 'ta') {
+            return match ($key) {
+                'understand' => 'உங்கள் கேள்வியைப் புரிந்துகொள்கிறேன்...',
+                'analyze_pet' => "{$petName} விவரங்களை ஆய்வு செய்கிறேன்...",
+                'prepare_answer' => 'தமிழில் முழுமையான பதிலைத் தயாரிக்கிறேன்...',
+                'examine_image' => 'படத்தை கவனமாக ஆய்வு செய்கிறேன்...',
+                'examine_video' => 'வீடியோ காட்சிகளை ஆய்வு செய்கிறேன்...',
+                'finalize_ta' => 'இறுதி தமிழ் பதிலை வடிவமைக்கிறேன்...',
+                default => 'செயலாக்குகிறேன்...'
+            };
+        }
+        return match ($key) {
+            'understand' => 'Understanding your question...',
+            'analyze_pet' => "Analyzing {$petName}'s information...",
+            'prepare_answer' => 'Preparing your answer...',
+            'examine_image' => 'Examining the uploaded image...',
+            'examine_video' => 'Analyzing extracted video frames...',
+            default => 'Preparing response...'
+        };
+    }
+
+    private function localizedDomainRefusal(string $targetLang): string {
+        return $targetLang === 'ta'
+            ? 'நான் உங்கள் செல்லப்பிராணி பராமரிப்பு உதவியாளர். செல்லப்பிராணிகள் மற்றும் அவற்றின் பராமரிப்பு தொடர்பான கேள்விகளுக்கு மட்டுமே என்னால் உதவ முடியும்.'
+            : self::NON_PET_RESPONSE;
+    }
+
+    private function localizedMediaRefusal(string $targetLang): string {
+        return $targetLang === 'ta'
+            ? 'நான் செல்லப்பிராணி பராமரிப்பு உதவியாளர் என்பதால், செல்லப்பிராணிகள் தொடர்பான படங்களை மட்டுமே பகுப்பாய்வு செய்ய முடியும்.'
+            : self::NON_PET_IMAGE_RESPONSE;
     }
 
     /**
@@ -367,26 +433,24 @@ class ChatController {
         $conversationId = !empty($input['conversation_id']) ? (int)$input['conversation_id'] : null;
 
         $pdo = Database::getConnection();
-        $langMode = $this->detectLanguageMode($userMessage);
-        $detectedLang = $this->detectLanguage($userMessage);
-
         $petContext = $this->resolvePetContext($pdo, (int)$currentUser['id'], $petId);
         $actualPetId = $petContext['id'] ?? $petId;
 
-        $conv = $this->resolveOrCreateConversation($pdo, (int)$currentUser['id'], $actualPetId, $conversationId, $userMessage, $detectedLang);
+        $conv = $this->resolveOrCreateConversation($pdo, (int)$currentUser['id'], $actualPetId, $conversationId, $userMessage, $userMessage);
         $conversationId = $conv['id'];
         $convTitle = $conv['title'];
+        $targetLang = $conv['language'];
 
         $history = $this->getRecentConversationHistory($pdo, (int)$currentUser['id'], $actualPetId, 6, $conversationId);
 
         if ($stream) {
             $this->beginSseStream();
-            $this->emitSseEvent('status', ['message' => 'Understanding your question...']);
+            $this->emitSseEvent('status', ['message' => $this->statusMessage('understand', $targetLang, $petContext)]);
         }
 
         // Strict Domain Check
         if ($this->isUnrelatedToPets($userMessage, $petContext, $history)) {
-            $refusal = self::NON_PET_RESPONSE;
+            $refusal = $this->localizedDomainRefusal($targetLang);
             $userMsgId = $this->saveMessageToDb($pdo, [
                 'conversation_id' => $conversationId,
                 'user_id' => (int)$currentUser['id'],
@@ -410,6 +474,7 @@ class ChatController {
                 'user_message_id' => $userMsgId,
                 'conversation_id' => $conversationId,
                 'conversation_title' => $convTitle,
+                'language' => $targetLang,
                 'sender' => 'assistant',
                 'sources' => [],
                 'pet' => $petContext,
@@ -427,7 +492,7 @@ class ChatController {
         }
 
         if ($stream) {
-            $this->emitSseEvent('status', ['message' => "Analyzing {$petContext['name']}'s information..."]);
+            $this->emitSseEvent('status', ['message' => $this->statusMessage('analyze_pet', $targetLang, $petContext)]);
         }
 
         $searchResults = [];
@@ -443,7 +508,7 @@ class ChatController {
         }
 
         $processedUserMessage = $this->normalizeUserQueryForModel($userMessage);
-        $systemPrompt = $this->buildSystemPrompt($petContext, $searchContext, $langMode);
+        $systemPrompt = $this->buildSystemPrompt($petContext, $searchContext, $targetLang);
 
         $messages = [['role' => 'system', 'content' => $systemPrompt]];
         foreach ($this->buildCompactModelHistory($history, 4) as $compactMsg) {
@@ -461,14 +526,12 @@ class ChatController {
         ]);
 
         if ($stream) {
-            $this->emitSseEvent('status', ['message' => 'Preparing your answer...']);
-            $startedWriting = false;
-            $aiResult = $this->ollama->chatStream($messages, function (string $delta) use (&$startedWriting) {
-                if (!$startedWriting) {
-                    $startedWriting = true;
-                    $this->emitSseEvent('delta', ['text' => "**English Answer:**\n\n"]);
+            $this->emitSseEvent('status', ['message' => $this->statusMessage('prepare_answer', $targetLang, $petContext)]);
+            $aiResult = $this->ollama->chatStream($messages, function (string $delta) use ($targetLang) {
+                // Stream English tokens live; hold Tamil until accurate single-pass Tamil output is ready
+                if ($targetLang === 'en') {
+                    $this->emitSseEvent('delta', ['text' => $delta]);
                 }
-                $this->emitSseEvent('delta', ['text' => $delta]);
             });
         } else {
             $aiResult = $this->ollama->chat($messages);
@@ -496,12 +559,12 @@ class ChatController {
 
         $aiContent = $aiResult['content'];
         if ($this->isAiRefusalResponse($aiContent)) {
-            $aiContent = self::NON_PET_RESPONSE;
+            $aiContent = $this->localizedDomainRefusal($targetLang);
         } else {
-            if ($stream) {
-                $this->emitSseEvent('status', ['message' => 'Translating answer to Tamil...']);
+            if ($stream && $targetLang === 'ta') {
+                $this->emitSseEvent('status', ['message' => $this->statusMessage('finalize_ta', $targetLang, $petContext)]);
             }
-            $aiContent = $this->formatBilingualResponse($aiContent, $langMode);
+            $aiContent = $this->finalizeSingleLanguageResponse($aiContent, $targetLang);
         }
 
         $aiMsgId = $this->saveMessageToDb($pdo, [
@@ -520,6 +583,7 @@ class ChatController {
             'user_message_id' => $userMsgId,
             'conversation_id' => $conversationId,
             'conversation_title' => $convTitle,
+            'language' => $targetLang,
             'sender' => 'assistant',
             'sources' => $searchResults,
             'pet' => $petContext,
@@ -571,32 +635,38 @@ class ChatController {
         $petContext = $this->resolvePetContext($pdo, (int)$currentUser['id'], $petId);
         $actualPetId = $petContext['id'] ?? $petId;
         $convSeed = !empty($userPrompt) ? $userPrompt : "Photo check for {$petContext['name']}";
-        $conv = $this->resolveOrCreateConversation($pdo, (int)$currentUser['id'], $actualPetId, $conversationId, $convSeed, 'en');
+        $conv = $this->resolveOrCreateConversation($pdo, (int)$currentUser['id'], $actualPetId, $conversationId, $convSeed, $userPrompt);
         $conversationId = $conv['id'];
+        $targetLang = $conv['language'];
+
+        $userMsgText = !empty($userPrompt)
+            ? $userPrompt
+            : ($targetLang === 'ta'
+                ? 'உடல்நல ஆய்விற்காக செல்லப்பிராணியின் படம் பதிவேற்றப்பட்டது.'
+                : 'Uploaded pet image for visual health assessment.');
 
         $userMsgId = $this->saveMessageToDb($pdo, [
             'conversation_id' => $conversationId,
             'user_id' => (int)$currentUser['id'],
             'pet_id' => $actualPetId,
             'sender' => 'user',
-            'message' => !empty($userPrompt) ? $userPrompt : 'Uploaded pet image for visual health assessment.',
+            'message' => $userMsgText,
             'image_url' => $imageUrl,
             'message_type' => 'image_upload'
         ]);
 
+        $modelPrompt = !empty($userPrompt) ? $this->normalizeUserQueryForModel($userPrompt) : '';
+
         if ($stream) {
             $this->beginSseStream();
-            $this->emitSseEvent('status', ['message' => 'Examining the uploaded image...']);
-            $startedWriting = false;
-            $aiResult = $this->ollama->analyzeImageStream($cleanBase64, $userPrompt, $petContext, function (string $delta) use (&$startedWriting) {
-                if (!$startedWriting) {
-                    $startedWriting = true;
-                    $this->emitSseEvent('delta', ['text' => "**English Answer:**\n\n"]);
+            $this->emitSseEvent('status', ['message' => $this->statusMessage('examine_image', $targetLang, $petContext)]);
+            $aiResult = $this->ollama->analyzeImageStream($cleanBase64, $modelPrompt, $petContext, function (string $delta) use ($targetLang) {
+                if ($targetLang === 'en') {
+                    $this->emitSseEvent('delta', ['text' => $delta]);
                 }
-                $this->emitSseEvent('delta', ['text' => $delta]);
             });
         } else {
-            $aiResult = $this->ollama->analyzeImage($cleanBase64, $userPrompt, $petContext);
+            $aiResult = $this->ollama->analyzeImage($cleanBase64, $modelPrompt, $petContext);
         }
 
         if (!$aiResult['success']) {
@@ -610,14 +680,15 @@ class ChatController {
 
         $aiContent = $aiResult['content'];
         if ($this->isNonPetImageResponse($aiContent)) {
-            $aiContent = self::NON_PET_IMAGE_RESPONSE;
+            $aiContent = $this->localizedMediaRefusal($targetLang);
             $parsedMeta = null;
         } else {
             $parsedMeta = $this->parseVisionResponse($aiContent);
-            if ($stream) {
-                $this->emitSseEvent('status', ['message' => 'Translating visual report to Tamil...']);
+            if ($stream && $targetLang === 'ta') {
+                $this->emitSseEvent('status', ['message' => $this->statusMessage('finalize_ta', $targetLang, $petContext)]);
             }
-            $aiContent = $this->formatBilingualResponse($aiContent, 'bilingual');
+            $aiContent = $this->finalizeSingleLanguageResponse($aiContent, $targetLang);
+            $parsedMeta = $this->translateVisionMetaIfNeeded($parsedMeta, $targetLang);
         }
 
         $aiMsgId = $this->saveMessageToDb($pdo, [
@@ -628,7 +699,7 @@ class ChatController {
             'message' => $aiContent,
             'image_url' => $imageUrl,
             'message_type' => 'image_analysis',
-            'analysis_metadata' => $parsedMeta ? json_encode($parsedMeta) : null
+            'analysis_metadata' => $parsedMeta ? json_encode($parsedMeta, JSON_UNESCAPED_UNICODE) : null
         ]);
 
         $payload = [
@@ -637,6 +708,7 @@ class ChatController {
             'user_message_id' => $userMsgId,
             'conversation_id' => $conversationId,
             'conversation_title' => $conv['title'],
+            'language' => $targetLang,
             'image_url' => $imageUrl,
             'metadata' => $parsedMeta,
             'pet' => $petContext,
@@ -692,13 +764,16 @@ class ChatController {
         $petContext = $this->resolvePetContext($pdo, (int)$currentUser['id'], $petId);
         $actualPetId = $petContext['id'] ?? $petId;
         $convSeed = !empty($userPrompt) ? $userPrompt : "Video check for {$petContext['name']}";
-        $conv = $this->resolveOrCreateConversation($pdo, (int)$currentUser['id'], $actualPetId, $conversationId, $convSeed, 'en');
+        $conv = $this->resolveOrCreateConversation($pdo, (int)$currentUser['id'], $actualPetId, $conversationId, $convSeed, $userPrompt);
         $conversationId = $conv['id'];
+        $targetLang = $conv['language'];
 
         $durationText = $durationSeconds > 0 ? round($durationSeconds, 1) . 's' : 'clip';
         $userDisplay = !empty($userPrompt)
             ? $userPrompt
-            : "Uploaded pet video ({$durationText}, {$frameCount} keyframes) for health and movement assessment.";
+            : ($targetLang === 'ta'
+                ? "உடல்நலம் மற்றும் செயல்பாடு ஆய்விற்காக வீடியோ ({$durationText}, {$frameCount} பிரேம்கள்) பதிவேற்றப்பட்டது."
+                : "Uploaded pet video ({$durationText}, {$frameCount} keyframes) for health and movement assessment.");
 
         $userMsgId = $this->saveMessageToDb($pdo, [
             'conversation_id' => $conversationId,
@@ -710,26 +785,25 @@ class ChatController {
             'message_type' => 'video_upload'
         ]);
 
+        $modelPrompt = !empty($userPrompt) ? $this->normalizeUserQueryForModel($userPrompt) : '';
+
         if ($stream) {
             $this->beginSseStream();
-            $this->emitSseEvent('status', ['message' => 'Analyzing extracted video frames...']);
-            $startedWriting = false;
+            $this->emitSseEvent('status', ['message' => $this->statusMessage('examine_video', $targetLang, $petContext)]);
             $aiResult = $this->ollama->analyzeVideoFramesStream(
                 $cleanBase64,
-                $userPrompt,
+                $modelPrompt,
                 $petContext,
                 $frameCount,
                 $durationSeconds,
-                function (string $delta) use (&$startedWriting) {
-                    if (!$startedWriting) {
-                        $startedWriting = true;
-                        $this->emitSseEvent('delta', ['text' => "**English Answer:**\n\n"]);
+                function (string $delta) use ($targetLang) {
+                    if ($targetLang === 'en') {
+                        $this->emitSseEvent('delta', ['text' => $delta]);
                     }
-                    $this->emitSseEvent('delta', ['text' => $delta]);
                 }
             );
         } else {
-            $aiResult = $this->ollama->analyzeVideoFrames($cleanBase64, $userPrompt, $petContext, $frameCount, $durationSeconds);
+            $aiResult = $this->ollama->analyzeVideoFrames($cleanBase64, $modelPrompt, $petContext, $frameCount, $durationSeconds);
         }
 
         if (!$aiResult['success']) {
@@ -743,17 +817,18 @@ class ChatController {
 
         $aiContent = $aiResult['content'];
         if ($this->isNonPetImageResponse($aiContent)) {
-            $aiContent = self::NON_PET_IMAGE_RESPONSE;
+            $aiContent = $this->localizedMediaRefusal($targetLang);
             $parsedMeta = null;
         } else {
             if (stripos($aiContent, 'cannot replace') === false && stripos($aiContent, 'still frames') === false) {
                 $aiContent .= "\n\nNote: This review evaluated {$frameCount} still video frames without audio and cannot replace an in-person veterinary physical examination.";
             }
             $parsedMeta = $this->parseVisionResponse($aiContent);
-            if ($stream) {
-                $this->emitSseEvent('status', ['message' => 'Translating video report to Tamil...']);
+            if ($stream && $targetLang === 'ta') {
+                $this->emitSseEvent('status', ['message' => $this->statusMessage('finalize_ta', $targetLang, $petContext)]);
             }
-            $aiContent = $this->formatBilingualResponse($aiContent, 'bilingual');
+            $aiContent = $this->finalizeSingleLanguageResponse($aiContent, $targetLang);
+            $parsedMeta = $this->translateVisionMetaIfNeeded($parsedMeta, $targetLang);
         }
 
         $aiMsgId = $this->saveMessageToDb($pdo, [
@@ -764,7 +839,7 @@ class ChatController {
             'message' => $aiContent,
             'image_url' => $imageUrl,
             'message_type' => 'video_analysis',
-            'analysis_metadata' => $parsedMeta ? json_encode($parsedMeta) : null
+            'analysis_metadata' => $parsedMeta ? json_encode($parsedMeta, JSON_UNESCAPED_UNICODE) : null
         ]);
 
         $payload = [
@@ -773,6 +848,7 @@ class ChatController {
             'user_message_id' => $userMsgId,
             'conversation_id' => $conversationId,
             'conversation_title' => $conv['title'],
+            'language' => $targetLang,
             'image_url' => $imageUrl,
             'metadata' => $parsedMeta,
             'pet' => $petContext,
@@ -1075,14 +1151,12 @@ CORE RULES:
 - Highlight urgent red flags if emergency symptoms exist.
 
 3. LANGUAGE & CLARITY (CRITICAL):
-- Always write exclusively in simple, natural, clear English (even if the user wrote in Tamil or Tanglish — our translator will generate the matching Tamil section automatically).
+- Write your response cleanly in simple, plain, clear English regardless of the language of earlier turns in chat history.
 - Use short paragraphs and concise bullets. Never repeat sentences, paragraphs, or warnings.
 - Never output internal reasoning or <think> tags. Output only the clean final answer.";
 
-        if ($lang === 'ta_meaning') {
-            $prompt .= "\n\nTAMIL MEANING REQUEST:
-The user is specifically asking for the Tamil meaning of a word, term, or sentence.
-Explain the term in simple, plain English and its importance for pet health and care.";
+        if ($lang === 'ta') {
+            $prompt .= "\n- Ensure clinical terms are clear and concise so accurate Tamil localization preserves every detail.";
         }
 
         if (!empty($searchContext)) {
@@ -1093,35 +1167,53 @@ Explain the term in simple, plain English and its importance for pet health and 
     }
 
     /**
-     * Detects language preference / mode for the user's input
+     * Dynamically resolves single target language ('en' or 'ta') from user text + active session fallback.
+     * Priority: explicit language instruction > dominant Tamil/Tanglish or English text > conversation history language.
      */
-    public function detectLanguageMode(string $text): string {
-        $clean = mb_strtolower(trim($text), 'UTF-8');
+    public function detectLanguageMode(string $text, ?string $conversationLang = null): string {
+        $trimmed = trim($text);
+        $fallback = ($conversationLang === 'ta') ? 'ta' : 'en';
 
-        // Tamil meaning request
-        if (preg_match('/(tamil meaning|meaning in tamil|tamil la enna|tamil translation|tamil artham|tamil porul|தமிழ் பொருள்|தமிழில் என்ன|what is the meaning of .* in tamil)/iu', $clean)) {
-            return 'ta_meaning';
+        if ($trimmed === '' || !preg_match('/[\p{L}]/u', $trimmed)) {
+            return $fallback;
         }
 
-        // English only request
-        if (preg_match('/(only english|english only|in english only|only in english|answer only in english|answer in english only|respond only in english|respond in english only|just english|strictly english)/iu', $clean)) {
-            return 'en_only';
+        $clean = mb_strtolower($trimmed, 'UTF-8');
+
+        // 1. Explicit language request always takes priority
+        if (preg_match('/\b(in\s+tamil|only\s+tamil|tamil\s+only|answer\s+(?:only\s+)?in\s+tamil|explain\s+(?:in\s+)?tamil|reply\s+(?:in\s+)?tamil|respond\s+(?:only\s+)?in\s+tamil|speak\s+in\s+tamil|tamil\s+la(?:\s+sollu|\s+mattum)?|tamilil(?:\s+mattum)?|just\s+tamil|strictly\s+tamil|tamil\s+meaning|meaning\s+in\s+tamil)\b|தமிழில்|தமிழ்\s*மட்டும்/iu', $clean)) {
+            return 'ta';
+        }
+        if (preg_match('/\b(in\s+english|only\s+english|english\s+only|answer\s+(?:only\s+)?in\s+english|explain\s+(?:in\s+)?english|reply\s+(?:in\s+)?english|respond\s+(?:only\s+)?in\s+english|speak\s+in\s+english|english\s+la(?:\s+sollu)?|just\s+english|strictly\s+english|aangilathil)\b|ஆங்கிலத்தில்/iu', $clean)) {
+            return 'en';
         }
 
-        // Tamil only request
-        if (preg_match('/(only tamil|tamil only|in tamil only|only in tamil|answer only in tamil|answer in tamil only|respond only in tamil|respond in tamil only|just tamil|strictly tamil|தமிழில் மட்டும்|தமிழ் மட்டும்|tamil la mattum|tamilil mattum)/iu', $clean)) {
-            return 'ta_only';
+        // Neutral acknowledgements preserve current session language
+        if (in_array($clean, ['ok', 'okay', 'thanks', 'thank you', 'yes', 'no', 'hmm', 'நன்றி', 'சரி'], true)) {
+            return preg_match('/[\x{0B80}-\x{0BFF}]/u', $clean) ? 'ta' : $fallback;
         }
 
-        // Default: Bilingual (English Answer + Tamil Translation)
-        return 'bilingual';
+        // 2. Count Tamil script words & Tanglish markers vs non-Tanglish English words
+        $tamilWords = preg_match_all('/[\x{0B80}-\x{0BFF}]+/u', $clean);
+        $tanglishCount = $this->translationService->countTanglishMarkers($clean);
+
+        preg_match_all('/\b[a-z]{3,}\b/i', $clean, $latinMatches);
+        $totalLatinLong = count($latinMatches[0] ?? []);
+        $pureEnglishWords = max(0, $totalLatinLong - $tanglishCount);
+
+        if ($tamilWords > 0) {
+            return ($pureEnglishWords > ($tamilWords * 2) && $tanglishCount === 0) ? 'en' : 'ta';
+        }
+
+        if ($tanglishCount >= 1) {
+            return ($tanglishCount >= $pureEnglishWords || $tanglishCount >= 2) ? 'ta' : 'en';
+        }
+
+        return 'en';
     }
 
-    /**
-     * Backward-compatible detectLanguage method
-     */
-    private function detectLanguage(string $text): string {
-        return $this->detectLanguageMode($text);
+    private function detectLanguage(string $text, ?string $conversationLang = null): string {
+        return $this->detectLanguageMode($text, $conversationLang);
     }
 
     /**
@@ -1250,11 +1342,11 @@ Explain the term in simple, plain English and its importance for pet health and 
 
     private function isNonPetImageResponse(string $text): bool {
         $trimmed = trim($text);
-        if ($trimmed === '') {
+        // Genuine non-pet refusals are short single sentences; long multi-point clinical outputs must never be discarded
+        if ($trimmed === '' || mb_strlen($trimmed) > 220) {
             return false;
         }
-        // Never discard a genuine multi-section clinical analysis
-        if (preg_match('/(?:1\.\s*Pet Identification|2\.\s*Image Observations|3\.\s*Possible Health Conditions)/i', $trimmed)) {
+        if (preg_match('/(?:Pet Identification|Image Observations|Possible Health Conditions|Recommended Actions)/i', $trimmed)) {
             return false;
         }
         $lower = mb_strtolower($trimmed, 'UTF-8');
