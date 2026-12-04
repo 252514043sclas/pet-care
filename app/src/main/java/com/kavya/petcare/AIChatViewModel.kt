@@ -2,16 +2,21 @@ package com.kavya.petcare
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.net.Uri
 import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.kavya.petcare.data.media.ExtractedVideoFrames
+import com.kavya.petcare.data.media.VideoFrameExtractor
 import com.kavya.petcare.data.models.*
 import com.kavya.petcare.data.repository.PetCareRepository
 import com.kavya.petcare.data.session.SessionManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 
 class AIChatViewModel(application: Application) : AndroidViewModel(application) {
@@ -31,6 +36,15 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
+    private val _isProcessingMedia = MutableStateFlow(false)
+    val isProcessingMedia: StateFlow<Boolean> = _isProcessingMedia.asStateFlow()
+
+    private val _streamingStatusMessage = MutableStateFlow<String?>(null)
+    val streamingStatusMessage: StateFlow<String?> = _streamingStatusMessage.asStateFlow()
+
+    private val _streamingPartialText = MutableStateFlow("")
+    val streamingPartialText: StateFlow<String> = _streamingPartialText.asStateFlow()
+
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
@@ -39,6 +53,9 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _selectedImageBase64 = MutableStateFlow<String?>(null)
     val selectedImageBase64: StateFlow<String?> = _selectedImageBase64.asStateFlow()
+
+    private val _selectedVideoFrames = MutableStateFlow<ExtractedVideoFrames?>(null)
+    val selectedVideoFrames: StateFlow<ExtractedVideoFrames?> = _selectedVideoFrames.asStateFlow()
 
     private val _activePet = MutableStateFlow<PetDto?>(null)
     val activePet: StateFlow<PetDto?> = _activePet.asStateFlow()
@@ -185,12 +202,18 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectImage(bitmap: Bitmap) {
+        clearSelectedVideo()
         _selectedImageBitmap.value = bitmap
-        val stream = ByteArrayOutputStream()
-        val scaled = scaleDownBitmap(bitmap, 768)
-        scaled.compress(Bitmap.CompressFormat.JPEG, 80, stream)
-        val byteArray = stream.toByteArray()
-        _selectedImageBase64.value = Base64.encodeToString(byteArray, Base64.NO_WRAP)
+        _errorMessage.value = null
+        viewModelScope.launch {
+            val encoded = withContext(Dispatchers.Default) {
+                val stream = ByteArrayOutputStream()
+                val scaled = scaleDownBitmap(bitmap, 512)
+                scaled.compress(Bitmap.CompressFormat.JPEG, 82, stream)
+                Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+            }
+            _selectedImageBase64.value = encoded
+        }
     }
 
     fun clearSelectedImage() {
@@ -198,10 +221,44 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
         _selectedImageBase64.value = null
     }
 
-    fun sendMessage(text: String, enableSearch: Boolean = true) {
-        val trimmed = text.trim()
-        val imageBase64 = _selectedImageBase64.value
+    fun selectVideo(videoUri: Uri) {
+        clearSelectedImage()
+        _errorMessage.value = null
+        _isProcessingMedia.value = true
+        _streamingStatusMessage.value = "Extracting representative video frames..."
 
+        viewModelScope.launch {
+            VideoFrameExtractor.extractForAnalysis(getApplication(), videoUri).fold(
+                onSuccess = { extracted ->
+                    _selectedVideoFrames.value = extracted
+                    _isProcessingMedia.value = false
+                    _streamingStatusMessage.value = null
+                },
+                onFailure = { err ->
+                    _selectedVideoFrames.value = null
+                    _isProcessingMedia.value = false
+                    _streamingStatusMessage.value = null
+                    _errorMessage.value = err.localizedMessage ?: "Failed to read selected video."
+                }
+            )
+        }
+    }
+
+    fun clearSelectedVideo() {
+        _selectedVideoFrames.value = null
+    }
+
+    fun sendMessage(text: String, enableSearch: Boolean = true) {
+        if (_isLoading.value || _isProcessingMedia.value) return
+
+        val trimmed = text.trim()
+        val videoFrames = _selectedVideoFrames.value
+        if (videoFrames != null) {
+            sendVideoMessage(videoFrames, trimmed)
+            return
+        }
+
+        val imageBase64 = _selectedImageBase64.value
         if (imageBase64 != null) {
             sendImageMessage(imageBase64, trimmed)
             return
@@ -212,7 +269,6 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
         val currentPetId = _activePet.value?.id ?: sessionManager.getActivePetId()
         val currentConvId = _activeConversation.value?.id
 
-        // Optimistically add user message to UI
         val tempUserMsg = ChatMessageDto(
             id = System.currentTimeMillis().toInt(),
             conversationId = currentConvId,
@@ -224,14 +280,18 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
         _messages.value = _messages.value + tempUserMsg
 
         _isLoading.value = true
+        _streamingStatusMessage.value = "Understanding your question..."
+        _streamingPartialText.value = ""
         _errorMessage.value = null
 
         viewModelScope.launch {
-            repository.sendChatMessage(
+            repository.streamChatMessage(
                 message = trimmed,
                 petId = currentPetId,
                 enableSearch = enableSearch,
-                conversationId = currentConvId
+                conversationId = currentConvId,
+                onStatus = { status -> _streamingStatusMessage.value = status },
+                onDelta = { delta -> _streamingPartialText.value += delta }
             ).fold(
                 onSuccess = { response ->
                     val assistantMsg = ChatMessageDto(
@@ -244,6 +304,8 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
                         createdAt = response.timestamp ?: "Just now"
                     )
                     _messages.value = _messages.value + assistantMsg
+                    _streamingStatusMessage.value = null
+                    _streamingPartialText.value = ""
                     _isLoading.value = false
 
                     if (_activeConversation.value == null && response.conversationId != null) {
@@ -255,6 +317,8 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
                     loadConversations()
                 },
                 onFailure = { err ->
+                    _streamingStatusMessage.value = null
+                    _streamingPartialText.value = ""
                     _isLoading.value = false
                     _errorMessage.value = err.localizedMessage
                     lastFailedAction = { sendMessage(trimmed, enableSearch) }
@@ -280,14 +344,18 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
 
         clearSelectedImage()
         _isLoading.value = true
+        _streamingStatusMessage.value = "Examining the uploaded image..."
+        _streamingPartialText.value = ""
         _errorMessage.value = null
 
         viewModelScope.launch {
-            repository.sendChatImage(
+            repository.streamChatImage(
                 imageBase64 = imageBase64,
                 prompt = prompt,
                 petId = currentPetId,
-                conversationId = currentConvId
+                conversationId = currentConvId,
+                onStatus = { status -> _streamingStatusMessage.value = status },
+                onDelta = { delta -> _streamingPartialText.value += delta }
             ).fold(
                 onSuccess = { response ->
                     val assistantMsg = ChatMessageDto(
@@ -301,20 +369,101 @@ class AIChatViewModel(application: Application) : AndroidViewModel(application) 
                         createdAt = response.timestamp ?: "Just now"
                     )
                     _messages.value = _messages.value + assistantMsg
+                    _streamingStatusMessage.value = null
+                    _streamingPartialText.value = ""
                     _isLoading.value = false
 
                     if (_activeConversation.value == null && response.conversationId != null) {
                         _activeConversation.value = ChatConversationDto(
                             id = response.conversationId,
-                            title = "Photo Health Analysis"
+                            title = response.conversationTitle ?: "Photo Health Analysis"
                         )
                     }
                     loadConversations()
                 },
                 onFailure = { err ->
+                    _streamingStatusMessage.value = null
+                    _streamingPartialText.value = ""
                     _isLoading.value = false
                     _errorMessage.value = err.localizedMessage
                     lastFailedAction = { sendImageMessage(imageBase64, prompt) }
+                }
+            )
+        }
+    }
+
+    private fun sendVideoMessage(frames: ExtractedVideoFrames, prompt: String) {
+        val currentPetId = _activePet.value?.id ?: sessionManager.getActivePetId()
+        val currentConvId = _activeConversation.value?.id
+        val durationLabel = if (frames.durationSeconds > 0f) {
+            String.format("%.1fs", frames.durationSeconds)
+        } else {
+            "clip"
+        }
+        val displayPrompt = if (prompt.isNotBlank()) {
+            "$prompt (Video: ${frames.fileName}, $durationLabel)"
+        } else {
+            "Uploaded pet video (${frames.fileName}, $durationLabel, ${frames.frameCount} keyframes) for health analysis."
+        }
+
+        val tempUserMsg = ChatMessageDto(
+            id = System.currentTimeMillis().toInt(),
+            conversationId = currentConvId,
+            sender = "user",
+            message = displayPrompt,
+            messageType = "video_upload",
+            createdAt = "Just now"
+        )
+        _messages.value = _messages.value + tempUserMsg
+
+        clearSelectedVideo()
+        _isLoading.value = true
+        _streamingStatusMessage.value = "Analyzing extracted video frames..."
+        _streamingPartialText.value = ""
+        _errorMessage.value = null
+
+        viewModelScope.launch {
+            repository.streamChatVideo(
+                storyboardBase64 = frames.storyboardBase64,
+                prompt = prompt,
+                petId = currentPetId,
+                conversationId = currentConvId,
+                frameCount = frames.frameCount,
+                durationSeconds = frames.durationSeconds,
+                videoSizeBytes = frames.videoSizeBytes,
+                onStatus = { status -> _streamingStatusMessage.value = status },
+                onDelta = { delta -> _streamingPartialText.value += delta }
+            ).fold(
+                onSuccess = { response ->
+                    val assistantMsg = ChatMessageDto(
+                        id = response.messageId ?: System.currentTimeMillis().toInt(),
+                        conversationId = response.conversationId ?: currentConvId,
+                        sender = "assistant",
+                        message = response.message,
+                        imageUrl = response.imageUrl,
+                        messageType = "video_analysis",
+                        analysisMetadata = response.metadata,
+                        createdAt = response.timestamp ?: "Just now"
+                    )
+                    _messages.value = _messages.value + assistantMsg
+                    _streamingStatusMessage.value = null
+                    _streamingPartialText.value = ""
+                    _isLoading.value = false
+
+                    if (_activeConversation.value == null && response.conversationId != null) {
+                        _activeConversation.value = ChatConversationDto(
+                            id = response.conversationId,
+                            title = response.conversationTitle ?: "Video Health Analysis"
+                        )
+                    }
+                    loadConversations()
+                },
+                onFailure = { err ->
+                    _streamingStatusMessage.value = null
+                    _streamingPartialText.value = ""
+                    _isLoading.value = false
+                    _errorMessage.value = err.localizedMessage
+                    lastFailedAction = { sendVideoMessage(frames, prompt) }
                 }
             )
         }

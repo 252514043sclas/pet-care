@@ -53,10 +53,24 @@ object NetworkConfig {
     @Volatile
     private var apiService: PetCareApiService? = null
 
+    @Volatile
+    private var streamingClient: OkHttpClient? = null
+
     fun getApiService(context: Context): PetCareApiService {
         return apiService ?: synchronized(this) {
             apiService ?: buildRetrofit(context).create(PetCareApiService::class.java).also {
                 apiService = it
+            }
+        }
+    }
+
+    /**
+     * Unbuffered OkHttpClient for Server-Sent Events (SSE) chat, image, and video streaming.
+     */
+    fun getStreamingClient(context: Context): OkHttpClient {
+        return streamingClient ?: synchronized(this) {
+            streamingClient ?: buildOkHttpClient(context, includeBodyLogger = false, acceptSse = true).also {
+                streamingClient = it
             }
         }
     }
@@ -66,19 +80,17 @@ object NetworkConfig {
         return sessionManager.getBaseUrl() ?: getAutoDetectedBaseUrl()
     }
 
-    private fun buildRetrofit(context: Context): Retrofit {
+    private fun buildOkHttpClient(
+        context: Context,
+        includeBodyLogger: Boolean,
+        acceptSse: Boolean = false
+    ): OkHttpClient {
         val sessionManager = SessionManager.getInstance(context)
-        val baseUrl = sessionManager.getBaseUrl() ?: getAutoDetectedBaseUrl()
-        Log.i(TAG, "Building Retrofit with Base URL: $baseUrl")
-
-        val loggingInterceptor = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
-        }
 
         val authInterceptor = Interceptor { chain ->
             val original = chain.request()
             val requestBuilder = original.newBuilder()
-                .header("Accept", "application/json")
+                .header("Accept", if (acceptSse) "text/event-stream" else "application/json")
                 .header("Content-Type", "application/json")
 
             val token = sessionManager.getToken()
@@ -97,18 +109,30 @@ object NetworkConfig {
             response
         }
 
-        val okHttpClient = OkHttpClient.Builder()
+        val builder = OkHttpClient.Builder()
             .addInterceptor(authInterceptor)
-            .addInterceptor(loggingInterceptor)
             .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(180, TimeUnit.SECONDS) // Ample duration for local AI vision/chat generation
+            .readTimeout(240, TimeUnit.SECONDS)
             .writeTimeout(120, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
-            .build()
+
+        if (includeBodyLogger) {
+            val loggingInterceptor = HttpLoggingInterceptor().apply {
+                level = HttpLoggingInterceptor.Level.BASIC
+            }
+            builder.addInterceptor(loggingInterceptor)
+        }
+
+        return builder.build()
+    }
+
+    private fun buildRetrofit(context: Context): Retrofit {
+        val baseUrl = getCurrentBaseUrl(context)
+        Log.i(TAG, "Building Retrofit with Base URL: $baseUrl")
 
         return Retrofit.Builder()
             .baseUrl(baseUrl)
-            .client(okHttpClient)
+            .client(buildOkHttpClient(context, includeBodyLogger = true, acceptSse = false))
             .addConverterFactory(GsonConverterFactory.create())
             .build()
     }
@@ -122,6 +146,7 @@ object NetworkConfig {
     fun resetClient() {
         synchronized(this) {
             apiService = null
+            streamingClient = null
         }
     }
 }

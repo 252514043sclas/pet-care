@@ -86,8 +86,12 @@ fun AIChatScreen(
     val conversations by viewModel.conversations.collectAsState()
     val activeConversation by viewModel.activeConversation.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val isProcessingMedia by viewModel.isProcessingMedia.collectAsState()
+    val streamingStatusMessage by viewModel.streamingStatusMessage.collectAsState()
+    val streamingPartialText by viewModel.streamingPartialText.collectAsState()
     val errorMessage by viewModel.errorMessage.collectAsState()
     val selectedImageBitmap by viewModel.selectedImageBitmap.collectAsState()
+    val selectedVideoFrames by viewModel.selectedVideoFrames.collectAsState()
     val activePet by viewModel.activePet.collectAsState()
     val userPets by viewModel.userPets.collectAsState()
     val systemHealth by viewModel.systemHealth.collectAsState()
@@ -141,13 +145,22 @@ fun AIChatScreen(
         }
     }
 
+    // Video picker launcher
+    val videoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.selectVideo(uri)
+        }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.loadActivePet()
         viewModel.loadConversations()
     }
 
-    // Auto-scroll to bottom on new messages
-    LaunchedEffect(messages.size, isLoading) {
+    // Auto-scroll to bottom on new messages and streaming token growth
+    LaunchedEffect(messages.size, isLoading, streamingPartialText.length) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
         }
@@ -588,8 +601,122 @@ fun AIChatScreen(
                     }
 
                     if (isLoading) {
-                        item {
-                            AITypingIndicator(petName = activePet?.name ?: "your pet")
+                        if (streamingPartialText.isNotEmpty()) {
+                            item(key = "streaming_assistant_bubble") {
+                                StreamingAssistantBubble(
+                                    partialText = streamingPartialText,
+                                    statusMessage = streamingStatusMessage
+                                )
+                            }
+                        } else {
+                            item(key = "typing_indicator") {
+                                AITypingIndicator(
+                                    petName = activePet?.name ?: "your pet",
+                                    liveStatus = streamingStatusMessage
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Video Frame Extraction Progress Pill
+            AnimatedVisibility(visible = isProcessingMedia) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = WarmPearl,
+                    border = BorderStroke(1.dp, MintSage.copy(alpha = 0.6f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = MintSage,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            text = streamingStatusMessage ?: "Extracting video frames for analysis...",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = EmeraldDark
+                        )
+                    }
+                }
+            }
+
+            // Video Preview Bar (when a pet video is ready)
+            AnimatedVisibility(visible = selectedVideoFrames != null) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    color = WarmPearl,
+                    shadowElevation = 4.dp,
+                    border = BorderStroke(1.5.dp, MintSage)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            selectedVideoFrames?.previewBitmap?.let { bmp ->
+                                Box(contentAlignment = Alignment.Center) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = "Video Keyframes",
+                                        modifier = Modifier
+                                            .size(62.dp, 50.dp)
+                                            .clip(RoundedCornerShape(10.dp)),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.55f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            Icons.Default.PlayArrow,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = "Pet Video Ready (${selectedVideoFrames?.frameCount ?: 4} Keyframes)",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = EmeraldDark
+                                )
+                                val secs = selectedVideoFrames?.durationSeconds ?: 0f
+                                val durLabel = if (secs > 0f) String.format("%.1fs", secs) else "clip"
+                                Text(
+                                    text = "${selectedVideoFrames?.fileName ?: "video"} • $durLabel • Tap Send",
+                                    fontSize = 11.sp,
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        IconButton(onClick = { viewModel.clearSelectedVideo() }, enabled = !isLoading) {
+                            Icon(Icons.Default.Close, contentDescription = "Remove Video", tint = AlertRose)
                         }
                     }
                 }
@@ -654,26 +781,39 @@ fun AIChatScreen(
                     // Camera Action
                     IconButton(
                         onClick = { cameraLauncher.launch(null) },
-                        modifier = Modifier.size(38.dp),
-                        enabled = !isLoading
+                        modifier = Modifier.size(34.dp),
+                        enabled = !isLoading && !isProcessingMedia
                     ) {
                         Icon(
                             Icons.Default.CameraAlt,
                             contentDescription = "Take Photo",
-                            tint = if (!isLoading) MintSage else TextMuted
+                            tint = if (!isLoading && !isProcessingMedia) MintSage else TextMuted
                         )
                     }
 
-                    // Gallery Action
+                    // Gallery Image Action
                     IconButton(
                         onClick = { galleryLauncher.launch("image/*") },
-                        modifier = Modifier.size(38.dp),
-                        enabled = !isLoading
+                        modifier = Modifier.size(34.dp),
+                        enabled = !isLoading && !isProcessingMedia
                     ) {
                         Icon(
                             Icons.Default.Image,
                             contentDescription = "Pick Image",
-                            tint = if (!isLoading) MintSage else TextMuted
+                            tint = if (!isLoading && !isProcessingMedia) MintSage else TextMuted
+                        )
+                    }
+
+                    // Video Upload Action
+                    IconButton(
+                        onClick = { videoLauncher.launch("video/*") },
+                        modifier = Modifier.size(34.dp),
+                        enabled = !isLoading && !isProcessingMedia
+                    ) {
+                        Icon(
+                            Icons.Default.Videocam,
+                            contentDescription = "Upload Video",
+                            tint = if (!isLoading && !isProcessingMedia) MintSage else TextMuted
                         )
                     }
 
@@ -686,12 +826,14 @@ fun AIChatScreen(
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 44.dp, max = 110.dp),
-                        enabled = !isLoading,
+                        enabled = !isLoading && !isProcessingMedia,
                         placeholder = {
                             Text(
-                                text = if (isLoading) "Waiting for AI response..."
+                                text = if (isLoading) "Generating response..."
+                                else if (isProcessingMedia) "Preparing video frames..."
+                                else if (selectedVideoFrames != null) "Add notes about symptoms or movement..."
                                 else if (selectedImageBitmap != null) "Add notes for visual scan..."
-                                else "Ask about ${activePet?.name ?: "your pet"} in simple English...",
+                                else "Ask about ${activePet?.name ?: "your pet"}...",
                                 fontSize = 13.sp,
                                 color = TextMuted
                             )
@@ -711,7 +853,7 @@ fun AIChatScreen(
                     Spacer(Modifier.width(6.dp))
 
                     // Send Button
-                    val canSend = (textInput.isNotBlank() || selectedImageBitmap != null) && !isLoading
+                    val canSend = (textInput.isNotBlank() || selectedImageBitmap != null || selectedVideoFrames != null) && !isLoading && !isProcessingMedia
                     Surface(
                         modifier = Modifier
                             .size(44.dp)
@@ -1228,25 +1370,73 @@ fun ActivePetHeader(
 }
 
 @Composable
-fun AITypingIndicator(petName: String) {
+fun StreamingAssistantBubble(
+    partialText: String,
+    statusMessage: String?
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.Start
+    ) {
+        if (!statusMessage.isNullOrBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 6.dp, bottom = 6.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    color = MintSage,
+                    strokeWidth = 1.8.dp
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = statusMessage,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MintSage
+                )
+            }
+        }
+        Surface(
+            modifier = Modifier.widthIn(max = 320.dp),
+            shape = RoundedCornerShape(18.dp, 18.dp, 18.dp, 4.dp),
+            color = WarmPearl,
+            shadowElevation = 2.dp,
+            border = BorderStroke(1.dp, MintSage.copy(alpha = 0.45f))
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                BilingualChatMessageContent(text = partialText)
+            }
+        }
+    }
+}
+
+@Composable
+fun AITypingIndicator(
+    petName: String,
+    liveStatus: String? = null
+) {
     val phrases = remember(petName) {
         listOf(
-            "Thinking...",
-            "Processing your request...",
-            "Analyzing $petName's health profile...",
-            "Consulting veterinary guidelines...",
-            "Formulating personalized care advice..."
+            "Understanding your question...",
+            "Analyzing $petName's information...",
+            "Consulting veterinary guidance...",
+            "Preparing your answer..."
         )
     }
 
     var phraseIndex by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(2200)
-            phraseIndex = (phraseIndex + 1) % phrases.size
+    LaunchedEffect(liveStatus) {
+        if (liveStatus.isNullOrBlank()) {
+            while (true) {
+                delay(2000)
+                phraseIndex = (phraseIndex + 1) % phrases.size
+            }
         }
     }
+
+    val displayedText = if (!liveStatus.isNullOrBlank()) liveStatus else phrases[phraseIndex]
 
     val infiniteTransition = rememberInfiniteTransition(label = "thinking_pulse")
     val alpha by infiniteTransition.animateFloat(
@@ -1299,9 +1489,9 @@ fun AITypingIndicator(petName: String) {
                 )
                 Spacer(Modifier.width(10.dp))
                 AnimatedContent(
-                    targetState = phrases[phraseIndex],
+                    targetState = displayedText,
                     transitionSpec = {
-                        fadeIn(animationSpec = tween(300)) togetherWith fadeOut(animationSpec = tween(300))
+                        fadeIn(animationSpec = tween(250)) togetherWith fadeOut(animationSpec = tween(250))
                     },
                     label = "status_text"
                 ) { text ->

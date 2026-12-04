@@ -72,39 +72,95 @@ class OllamaService {
     }
 
     /**
-     * General chat completion
+     * Build default CPU-tuned inference options.
      */
-    public function chat(array $messages, array $extraOptions = []): array {
-        // Build ChatML prompt with prefilled <think>\n</think>\n to bypass prolonged thinking loops on CPU
+    private function defaultOptions(array $extraOptions = [], int $defaultNumPredict = 1200): array {
+        return array_merge([
+            'num_gpu' => $this->numGpu,
+            'num_thread' => $this->numThreads,
+            'num_ctx' => 3072,
+            'num_predict' => $defaultNumPredict,
+            'temperature' => 0.3,
+            'repeat_penalty' => 1.18,
+            'repeat_last_n' => 128,
+            'top_p' => 0.9,
+            'top_k' => 40,
+        ], $extraOptions);
+    }
+
+    /**
+     * Build ChatML prompt with empty think block so qwen3-vl skips chain-of-thought stalls.
+     */
+    private function buildChatMLPrompt(array $messages): string {
         $prompt = '';
         foreach ($messages as $msg) {
             $role = $msg['role'];
             $content = $msg['content'];
             $prompt .= "<|im_start|>{$role}\n{$content}<|im_end|>\n";
         }
-        $prompt .= "<|im_start|>assistant\n<think>\n</think>\n";
+        return $prompt . "<|im_start|>assistant\n<think>\n</think>\n";
+    }
 
-        $options = array_merge([
-            'num_gpu' => $this->numGpu,
-            'num_thread' => $this->numThreads,
-            'num_ctx' => 2048,
-            'num_predict' => 700,
-            'temperature' => 0.3,
-            'repeat_penalty' => 1.25,
-            'repeat_last_n' => 128,
-            'top_p' => 0.9,
-            'top_k' => 40,
-        ], $extraOptions);
+    /**
+     * Clean raw model output, removing leaked think blocks or narrator preambles.
+     */
+    private function cleanModelOutput(string $content, ?string $doneReason = null): string {
+        $content = trim($content);
+        if (empty($content)) {
+            return '';
+        }
+        if (strpos($content, '</think>') !== false) {
+            $content = substr($content, strpos($content, '</think>') + 8);
+        }
+        $content = preg_replace('/<think>.*?<\/think>/is', '', $content);
+        $content = preg_replace('/^(?:(?:The user|First,?\s*(?:I need|let\'s)|Now,?\s*let\'s|Wait|From the dossier|Let me|Okay|As a|I need to|I will|I should)[^\n]*\n*)+/is', '', trim($content));
+        $content = self::deduplicateResponse($content);
 
+        // If generation stopped on max token boundary mid-sentence, trim trailing incomplete fragment
+        if ($doneReason === 'length' && !preg_match('/[.!?।\n]$/u', $content)) {
+            $lastTerminator = max(
+                (int)mb_strrpos($content, '.'),
+                (int)mb_strrpos($content, '!'),
+                (int)mb_strrpos($content, '?')
+            );
+            if ($lastTerminator > (int)(mb_strlen($content) * 0.6)) {
+                $content = trim(mb_substr($content, 0, $lastTerminator + 1));
+            }
+        }
+
+        return $content;
+    }
+
+    /**
+     * General chat completion (non-streaming).
+     */
+    public function chat(array $messages, array $extraOptions = []): array {
         $payload = [
             'model' => $this->model,
-            'prompt' => $prompt,
+            'prompt' => $this->buildChatMLPrompt($messages),
             'raw' => true,
-            'options' => $options,
+            'keep_alive' => '30m',
+            'options' => $this->defaultOptions($extraOptions, 1200),
             'stream' => false
         ];
 
         return $this->sendGenerateRequest($payload);
+    }
+
+    /**
+     * General chat completion with live token streaming callback.
+     */
+    public function chatStream(array $messages, callable $onDelta, array $extraOptions = []): array {
+        $payload = [
+            'model' => $this->model,
+            'prompt' => $this->buildChatMLPrompt($messages),
+            'raw' => true,
+            'keep_alive' => '30m',
+            'options' => $this->defaultOptions($extraOptions, 1200),
+            'stream' => true
+        ];
+
+        return $this->sendStreamingNdjsonRequest("{$this->baseUrl}/api/generate", $payload, false, $onDelta);
     }
 
     private function sendGenerateRequest(array $payload): array {
@@ -139,22 +195,14 @@ class OllamaService {
         }
 
         $data = json_decode($raw, true);
-        $content = trim($data['response'] ?? '');
-
-        // Remove raw thinking blocks if emitted inside content
-        if (!empty($content)) {
-            if (strpos($content, '</think>') !== false) {
-                $content = substr($content, strpos($content, '</think>') + 8);
-            }
-            $content = preg_replace('/<think>.*?<\/think>/is', '', $content);
-            $content = preg_replace('/^(?:(?:The user|First,?\s*(?:I need|let\'s)|Now,?\s*let\'s|Wait|From the dossier|Let me|Okay|As a|I need to|I will|I should)[^\n]*\n*)+/is', '', trim($content));
-            $content = self::deduplicateResponse($content);
-        }
+        $doneReason = $data['done_reason'] ?? null;
+        $content = $this->cleanModelOutput($data['response'] ?? '', $doneReason);
 
         return [
             'success' => true,
             'content' => $content,
             'model' => $data['model'] ?? $this->model,
+            'done_reason' => $doneReason,
             'total_duration' => $data['total_duration'] ?? 0,
             'eval_count' => $data['eval_count'] ?? 0,
             'elapsed' => $elapsed
@@ -162,70 +210,271 @@ class OllamaService {
     }
 
     /**
-     * Multimodal image analysis
+     * Multimodal image analysis (6-section clinical format).
      */
-    public function analyzeImage(string $imageBase64, string $prompt, array $petContext = []): array {
-        $petSpecies = $petContext['species'] ?? 'pet';
+    public function analyzeImage(string $imageBase64, string $prompt = '', array $petContext = []): array {
+        $payload = $this->buildImagePayload($imageBase64, $prompt, $petContext, false);
+        return $this->sendChatRequest($payload);
+    }
+
+    /**
+     * Streaming multimodal image analysis.
+     */
+    public function analyzeImageStream(string $imageBase64, string $prompt, array $petContext, callable $onDelta): array {
+        $payload = $this->buildImagePayload($imageBase64, $prompt, $petContext, true);
+        return $this->sendStreamingNdjsonRequest("{$this->baseUrl}/api/chat", $payload, true, $onDelta);
+    }
+
+    /**
+     * Multimodal video storyboard analysis (multiple extracted frames composed into a labeled grid).
+     */
+    public function analyzeVideoFrames(string $storyboardBase64, string $prompt = '', array $petContext = [], int $frameCount = 4, float $durationSeconds = 0.0): array {
+        $payload = $this->buildVideoPayload($storyboardBase64, $prompt, $petContext, $frameCount, $durationSeconds, false);
+        return $this->sendChatRequest($payload);
+    }
+
+    /**
+     * Streaming multimodal video storyboard analysis.
+     */
+    public function analyzeVideoFramesStream(string $storyboardBase64, string $prompt, array $petContext, int $frameCount, float $durationSeconds, callable $onDelta): array {
+        $payload = $this->buildVideoPayload($storyboardBase64, $prompt, $petContext, $frameCount, $durationSeconds, true);
+        return $this->sendStreamingNdjsonRequest("{$this->baseUrl}/api/chat", $payload, true, $onDelta);
+    }
+
+    private function buildImagePayload(string $imageBase64, string $prompt, array $petContext, bool $stream): array {
         $petName = $petContext['name'] ?? 'the pet';
+        $petSpecies = $petContext['species'] ?? 'pet';
         $petAge = $petContext['age_years'] ?? ($petContext['age'] ?? 'unknown age');
         $petBreed = $petContext['breed'] ?? 'unknown breed';
         $petWeight = !empty($petContext['weight_kg']) ? "{$petContext['weight_kg']} kg" : 'unknown weight';
 
-        $systemPrompt = "You are a professional, compassionate veterinary AI assistant specializing in clinical triage and pet health education.
+        $systemPrompt = "You are a professional, compassionate veterinary AI assistant specializing in visual clinical triage and pet care guidance.
 Pet Context: Name: {$petName}, Species: {$petSpecies}, Breed: {$petBreed}, Age: {$petAge}, Weight: {$petWeight}.
 
-CRITICAL VETERINARY DIRECTIVES:
-1. Examine the image carefully for visible anatomical features, skin abnormalities, wounds, lesions, swelling, parasites, posture, or inflammation.
-2. Consider {$petName}'s species ({$petSpecies}) and breed ({$petBreed}) in your visual assessment.
-3. If the image DOES NOT show a pet or animal (e.g. human face, scenery, vehicle, document, or food for humans), reply with EXACTLY:
+CRITICAL DIRECTIVES:
+1. Examine the image carefully for visible anatomy, skin/coat condition, wounds, rashes, swelling, eye/ear discharge, parasites, posture, or discomfort.
+2. If the image is genuinely NOT of any animal at all (e.g. only humans, cars, buildings, documents, scenery, or non-pet food), reply with EXACTLY:
 \"I'm a pet care assistant, so I can only analyze pet-related images.\"
-4. NEVER claim that an image alone confirms a medical diagnosis.
-5. NEVER state confidence scores as clinically validated probabilities.
-6. If the photograph is blurry, dark, or unclear, politely advise the user to provide a clearer, well-lit photo.
-7. If severe signs are detected (such as deep active bleeding, respiratory distress, pale gums, profound trauma, severe burns, or neurological symptoms), immediately mark Severity as 'Emergency' and instruct the user to seek immediate emergency veterinary hospital attention.
+   Note: Even if the animal in the photo is a different breed or species than {$petName}, STILL analyze the animal shown.
+3. If the image is too blurry, dark, cropped, or unclear to evaluate safely, clearly explain what cannot be seen and politely ask the user for a clearer, well-lit photo.
+4. NEVER claim that visual inspection alone gives a confirmed medical diagnosis or laboratory certainty.
+5. Severity selection rules:
+   - Emergency warning signs: active/heavy bleeding, severe respiratory distress, pale/blue gums, collapse, seizures, severe trauma, poisoning, or major eye rupture.
+   - High concern: open infected wounds, severe swelling, persistent vomiting/diarrhea signs, intense pain/immobility.
+   - Moderate concern: localized rash, ear redness, mild limping/swelling, flaky patches, scabs needing prompt vet check.
+   - Low concern: healthy coat/posture or very minor superficial irritation suitable for careful home monitoring.
 
-You MUST structure your response strictly in the following format:
-- Pet type: [Identified animal and observed breed characteristics, e.g. {$petSpecies} / {$petBreed}]
-- Visible observations: [Objective description of visible skin, coat, wound, swelling, eyes, or condition]
-- Possible conditions: [Potential differential diagnoses to discuss with a vet, e.g., superficial dermatitis, hot spot, laceration, etc.]
-- Severity: [Choose one: Low, Moderate, High, or Emergency]
-- Confidence: [Qualitative assessment: Preliminary / Low / Moderate / High visual indication]
-- Recommended care: [Immediate home comfort steps, hygiene, safe cleaning if superficial, what NOT to do]
-- When to visit a veterinarian: [Specific red-flag triggers requiring in-person clinical examination]";
+Provide a clear, complete, concise English report (2-3 crisp bullets per heading, zero filler) using EXACTLY these 6 numbered headings:
 
-        $userContent = $prompt;
-        if (empty(trim($userContent))) {
-            $userContent = "Please examine this image of {$petName} ({$petSpecies}) and provide a thorough clinical visual assessment using the required veterinary format.";
+1. Pet Identification:
+[Identify the animal species, approximate breed characteristics if visible, and coat/body features]
+
+2. Image Observations:
+[Describe visible signs clearly: coat, skin, eyes, ears, paws, wounds, swelling, posture, or normal healthy appearance]
+
+3. Possible Health Conditions:
+[List possible non-definitive causes or differential considerations a veterinarian would check, or state clearly if the pet looks healthy/unclear]
+
+4. Severity:
+[Pick one: Low concern / Moderate concern / High concern / Emergency warning signs] - [1-2 sentence explanation of why]
+
+5. Recommended Actions:
+[Practical, safe immediate home care and monitoring steps, plus what to avoid doing]
+
+6. Veterinary Advice:
+[When to book a routine checkup vs urgent/emergency clinic visit, and specific red-flag symptoms to watch for]";
+
+        $userContent = trim($prompt);
+        if (empty($userContent)) {
+            $userContent = "Please analyze this image of {$petName} ({$petSpecies}) thoroughly using all 6 sections.";
+        }
+
+        // Trailing assistant prefill disables prolonged hidden <think> reasoning on qwen3-vl:2b
+        $messages = [
+            ['role' => 'system', 'content' => $systemPrompt],
+            ['role' => 'user', 'content' => $userContent, 'images' => [$imageBase64]],
+            ['role' => 'assistant', 'content' => "<think>\n</think>\n"]
+        ];
+
+        return [
+            'model' => $this->model,
+            'messages' => $messages,
+            'keep_alive' => '30m',
+            'options' => $this->defaultOptions(['temperature' => 0.25], 1200),
+            'stream' => $stream
+        ];
+    }
+
+    private function buildVideoPayload(string $storyboardBase64, string $prompt, array $petContext, int $frameCount, float $durationSeconds, bool $stream): array {
+        $petName = $petContext['name'] ?? 'the pet';
+        $petSpecies = $petContext['species'] ?? 'pet';
+        $petAge = $petContext['age_years'] ?? ($petContext['age'] ?? 'unknown age');
+        $petBreed = $petContext['breed'] ?? 'unknown breed';
+        $petWeight = !empty($petContext['weight_kg']) ? "{$petContext['weight_kg']} kg" : 'unknown weight';
+        $durationLabel = $durationSeconds > 0 ? round($durationSeconds, 1) . " seconds" : "short clip";
+
+        $systemPrompt = "You are a professional, compassionate veterinary AI assistant analyzing a sequence of {$frameCount} chronological video frames ({$durationLabel} clip) arranged in a grid (Frame 1 to Frame {$frameCount}).
+Pet Context: Name: {$petName}, Species: {$petSpecies}, Breed: {$petBreed}, Age: {$petAge}, Weight: {$petWeight}.
+
+CRITICAL DIRECTIVES:
+1. Compare Frame 1 through Frame {$frameCount} to observe posture changes, gait/limping, breathing effort, scratching/itching, shaking, lethargy, swelling, coat condition, or visible distress.
+2. Remember you are inspecting extracted still frames without audio or full continuous motion. Be transparent about what the still frames do or do not clearly show, and NEVER claim to have heard sounds or performed a definitive medical exam.
+3. If none of the frames show any animal at all, reply with EXACTLY:
+\"I'm a pet care assistant, so I can only analyze pet-related images.\"
+   Note: Analyze any real animal visible in the frames even if it differs from {$petName}'s listed breed or species.
+4. If the frames are blurry, too dark, or unclear, politely state that limitation and ask for a clearer, well-lit clip or photo.
+
+Provide a clear, complete, concise English report (2-3 crisp bullets per heading, zero filler) using EXACTLY these 6 numbered headings:
+
+1. Pet Identification:
+[Identify the pet species, visible features, and note this assessment is based on {$frameCount} extracted video frames]
+
+2. Image Observations:
+[Describe visible appearance, movement/posture progression across Frame 1..Frame {$frameCount}, breathing, limping, coat/skin, or behavioral signs]
+
+3. Possible Health Conditions:
+[List possible considerations associated with the observed behavior, gait, posture, or visible signs]
+
+4. Severity:
+[Pick one: Low concern / Moderate concern / High concern / Emergency warning signs] - [Explain clearly why]
+
+5. Recommended Actions:
+[Practical immediate observation, rest, safety, and comfort steps]
+
+6. Veterinary Advice:
+[State clearly that video frame analysis cannot replace an in-person veterinary physical exam, and list urgent red flags requiring prompt or emergency care]";
+
+        $userContent = trim($prompt);
+        if (empty($userContent)) {
+            $userContent = "Please analyze these {$frameCount} chronological frames from a {$durationLabel} video of {$petName} ({$petSpecies}) using all 6 sections.";
         }
 
         $messages = [
-            [
-                'role' => 'system',
-                'content' => $systemPrompt
-            ],
-            [
-                'role' => 'user',
-                'content' => $userContent,
-                'images' => [$imageBase64]
-            ]
+            ['role' => 'system', 'content' => $systemPrompt],
+            ['role' => 'user', 'content' => $userContent, 'images' => [$storyboardBase64]],
+            ['role' => 'assistant', 'content' => "<think>\n</think>\n"]
         ];
 
-        $payload = [
+        return [
             'model' => $this->model,
             'messages' => $messages,
-            'options' => [
-                'num_gpu' => $this->numGpu,
-                'num_thread' => $this->numThreads,
-                'num_ctx' => 2048,
-                'num_predict' => 850,
-                'temperature' => 0.2, // Fast, deterministic visual triage
-                'top_p' => 0.9,
-                'top_k' => 40
-            ],
-            'stream' => false
+            'keep_alive' => '30m',
+            'options' => $this->defaultOptions(['temperature' => 0.25], 1200),
+            'stream' => $stream
         ];
+    }
 
-        return $this->sendChatRequest($payload);
+    /**
+     * Streams NDJSON from Ollama (/api/generate or /api/chat) and fires $onDelta per clean text chunk.
+     */
+    private function sendStreamingNdjsonRequest(string $url, array $payload, bool $isChatEndpoint, callable $onDelta): array {
+        @set_time_limit(300);
+        @ini_set('max_execution_time', '300');
+
+        $buffer = '';
+        $accumulated = '';
+        $inThinkBlock = false;
+        $evalCount = 0;
+        $totalDuration = 0;
+        $doneReason = null;
+        $modelName = $this->model;
+        $streamError = null;
+        $emittedAny = false;
+
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 240);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, [
+            'Content-Type: application/json',
+            'Accept: application/x-ndjson'
+        ]);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use (
+            &$buffer, &$accumulated, &$inThinkBlock, &$evalCount, &$totalDuration,
+            &$doneReason, &$modelName, &$streamError, &$emittedAny, $isChatEndpoint, $onDelta
+        ) {
+            $buffer .= $chunk;
+            while (($nlPos = strpos($buffer, "\n")) !== false) {
+                $line = trim(substr($buffer, 0, $nlPos));
+                $buffer = substr($buffer, $nlPos + 1);
+                if ($line === '') continue;
+
+                $item = json_decode($line, true);
+                if (!is_array($item)) continue;
+
+                if (!empty($item['error'])) {
+                    $streamError = $item['error'];
+                    continue;
+                }
+
+                if (!empty($item['model'])) {
+                    $modelName = $item['model'];
+                }
+
+                $piece = $isChatEndpoint ? ($item['message']['content'] ?? '') : ($item['response'] ?? '');
+                if ($piece !== '') {
+                    if (strpos($piece, '<think>') !== false) {
+                        $inThinkBlock = true;
+                        $piece = preg_replace('/<think>.*$/is', '', $piece);
+                    }
+                    if ($inThinkBlock) {
+                        if (strpos($piece, '</think>') !== false) {
+                            $inThinkBlock = false;
+                            $piece = substr($piece, strpos($piece, '</think>') + 8);
+                        } else {
+                            $piece = '';
+                        }
+                    } elseif (strpos($piece, '</think>') !== false) {
+                        $piece = substr($piece, strpos($piece, '</think>') + 8);
+                    }
+
+                    $piece = preg_replace('/[\x{4e00}-\x{9fff}]+/u', '', $piece);
+                    if ($piece !== '') {
+                        if (!$emittedAny) {
+                            $piece = ltrim($piece);
+                        }
+                        if ($piece !== '') {
+                            $emittedAny = true;
+                            $accumulated .= $piece;
+                            $onDelta($piece);
+                        }
+                    }
+                }
+
+                if (!empty($item['done'])) {
+                    $evalCount = $item['eval_count'] ?? $evalCount;
+                    $totalDuration = $item['total_duration'] ?? $totalDuration;
+                    $doneReason = $item['done_reason'] ?? $doneReason;
+                }
+            }
+            return strlen($chunk);
+        });
+
+        $t0 = microtime(true);
+        $ok = curl_exec($ch);
+        $elapsed = round(microtime(true) - $t0, 2);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlError = curl_error($ch);
+        curl_close($ch);
+
+        if ($ok === false || $httpCode !== 200 || $streamError !== null) {
+            return [
+                'success' => false,
+                'error' => $streamError ?: ($curlError ?: "Ollama returned HTTP {$httpCode}"),
+                'elapsed' => $elapsed
+            ];
+        }
+
+        $clean = $this->cleanModelOutput($accumulated, $doneReason);
+        return [
+            'success' => true,
+            'content' => $clean,
+            'model' => $modelName,
+            'done_reason' => $doneReason,
+            'total_duration' => $totalDuration,
+            'eval_count' => $evalCount,
+            'elapsed' => $elapsed
+        ];
     }
 
     private function sendChatRequest(array $payload): array {
@@ -260,18 +509,8 @@ You MUST structure your response strictly in the following format:
         }
 
         $data = json_decode($raw, true);
-        $content = trim($data['message']['content'] ?? '');
-
-        // Remove raw thinking blocks if emitted inside content
-        if (!empty($content)) {
-            if (strpos($content, '</think>') !== false) {
-                $content = substr($content, strpos($content, '</think>') + 8);
-            }
-            $content = preg_replace('/<think>.*?<\/think>/is', '', $content);
-            // Remove leading third-person narrator internal monologue if emitted
-            $content = preg_replace('/^(?:(?:The user|First,?\s*I need|Wait|From the dossier|Let me|Okay|As a|I need to|I will|I should)[^\n]*\n*)+/is', '', trim($content));
-            $content = self::deduplicateResponse($content);
-        }
+        $doneReason = $data['done_reason'] ?? null;
+        $content = $this->cleanModelOutput($data['message']['content'] ?? '', $doneReason);
 
         // Fallback: if model's reasoning filled thinking before final content tag
         if (empty($content) && !empty($data['message']['thinking'])) {
@@ -297,6 +536,7 @@ You MUST structure your response strictly in the following format:
             'content' => $content,
             'thinking' => $data['message']['thinking'] ?? null,
             'model' => $data['model'] ?? $this->model,
+            'done_reason' => $doneReason,
             'total_duration' => $data['total_duration'] ?? 0,
             'eval_count' => $data['eval_count'] ?? 0,
             'elapsed' => $elapsed

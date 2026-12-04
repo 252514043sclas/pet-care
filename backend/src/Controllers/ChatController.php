@@ -187,7 +187,173 @@ class ChatController {
      * POST /api/chat
      * Conversational pet-care chat with optional web-search augmentation
      */
+    /**
+     * Resolve an existing user-owned conversation or create a new one.
+     */
+    private function resolveOrCreateConversation(PDO $pdo, int $userId, ?int $petId, ?int $conversationId, string $titleSeed, string $lang = 'en'): array {
+        $convTitle = 'Pet Consultation';
+        if ($conversationId !== null) {
+            $checkStmt = $pdo->prepare('SELECT id, title FROM chat_conversations WHERE id = :cid AND user_id = :uid');
+            $checkStmt->execute([':cid' => $conversationId, ':uid' => $userId]);
+            $conv = $checkStmt->fetch(PDO::FETCH_ASSOC);
+            if ($conv) {
+                $updConv = $pdo->prepare('UPDATE chat_conversations SET updated_at = NOW() WHERE id = :cid');
+                $updConv->execute([':cid' => $conversationId]);
+                return ['id' => (int)$conv['id'], 'title' => $conv['title']];
+            }
+        }
+
+        $convTitle = $this->generateConversationTitle($titleSeed);
+        $createConvStmt = $pdo->prepare('
+            INSERT INTO chat_conversations (user_id, pet_id, title, language, created_at, updated_at)
+            VALUES (:uid, :pid, :title, :lang, NOW(), NOW())
+        ');
+        $createConvStmt->execute([
+            ':uid' => $userId,
+            ':pid' => $petId,
+            ':title' => $convTitle,
+            ':lang' => $lang
+        ]);
+        return ['id' => (int)$pdo->lastInsertId(), 'title' => $convTitle];
+    }
+
+    /**
+     * Trims previous bilingual turns to compact English-only summaries for fast Ollama context windows.
+     */
+    private function buildCompactModelHistory(array $history, int $maxTurns = 4): array {
+        $recent = count($history) > $maxTurns ? array_slice($history, -$maxTurns) : $history;
+        $compact = [];
+        foreach ($recent as $h) {
+            $msg = (string)$h['message'];
+            // Strip Tamil section from assistant history so Ollama stays fast and focused in English
+            foreach (['**தமிழ் பதில்:**', '**தமிழ் விளக்கம்:**'] as $marker) {
+                $pos = mb_strpos($msg, $marker);
+                if ($pos !== false) {
+                    $msg = mb_substr($msg, 0, $pos);
+                    break;
+                }
+            }
+            $msg = trim(str_replace(['**English Answer:**', '**English Explanation:**'], '', $msg));
+            if (mb_strlen($msg) > 280) {
+                $msg = mb_substr($msg, 0, 280) . '...';
+            }
+            if ($msg !== '') {
+                $compact[] = [
+                    'role' => $h['sender'] === 'user' ? 'user' : 'assistant',
+                    'content' => $msg
+                ];
+            }
+        }
+        return $compact;
+    }
+
+    /**
+     * Wraps clean English output with accurate Tamil translation into the mandatory bilingual response.
+     */
+    private function formatBilingualResponse(string $aiContent, string $langMode = 'bilingual'): string {
+        $aiContent = preg_replace('/^I\'m a pet care assistant[^\n.]*[.\n]*/i', '', $aiContent);
+        $cleanEn = trim(str_replace(
+            ['**English Answer:**', '**English Explanation:**', '**தமிழ் பதில்:**', '**தமிழ் விளக்கம்:**'],
+            '',
+            $aiContent
+        ));
+
+        if ($langMode === 'ta_meaning') {
+            $tamilExplanation = $this->translationService->englishToTamil($cleanEn);
+            $combined = "**English Explanation:**\n\n" . $cleanEn . "\n\n**தமிழ் விளக்கம்:**\n\n" . $tamilExplanation;
+        } else {
+            $tamilAnswer = $this->translationService->englishToTamil($cleanEn);
+            $combined = "**English Answer:**\n\n" . $cleanEn . "\n\n**தமிழ் பதில்:**\n\n" . $tamilAnswer;
+        }
+
+        return OllamaService::deduplicateResponse($combined);
+    }
+
+    /**
+     * Validates, decodes, and saves uploaded image or video storyboard frame image under /uploads/chat/.
+     */
+    private function decodeAndStoreChatImage(string $rawImage, string $prefix = 'chat_'): array {
+        $cleanBase64 = $rawImage;
+        if (preg_match('/^data:image\/(\w+);base64,/', $rawImage)) {
+            $cleanBase64 = substr($rawImage, strpos($rawImage, ',') + 1);
+        }
+
+        $decoded = base64_decode($cleanBase64, true);
+        if ($decoded === false) {
+            Response::error('Invalid base64 image data', 422);
+        }
+        if (strlen($decoded) > 8 * 1024 * 1024) {
+            Response::error('Media file exceeds the 8 MB maximum frame limit', 413);
+        }
+
+        $imageFileName = $prefix . time() . '_' . bin2hex(random_bytes(6)) . '.jpg';
+        $uploadDir = __DIR__ . '/../../public/uploads/chat/';
+        if (!is_dir($uploadDir)) {
+            mkdir($uploadDir, 0777, true);
+        }
+        file_put_contents($uploadDir . $imageFileName, $decoded);
+
+        return [
+            'base64' => $cleanBase64,
+            'url' => '/uploads/chat/' . $imageFileName
+        ];
+    }
+
+    private function beginSseStream(): void {
+        while (ob_get_level() > 0) {
+            @ob_end_clean();
+        }
+        @ob_implicit_flush(true);
+        @set_time_limit(300);
+        @ini_set('max_execution_time', '300');
+        @ini_set('zlib.output_compression', '0');
+
+        header('Content-Type: text/event-stream; charset=utf-8');
+        header('Cache-Control: no-cache, no-store, must-revalidate');
+        header('Connection: close');
+        header('X-Accel-Buffering: no');
+    }
+
+    private function emitSseEvent(string $type, array $data = []): void {
+        $payload = array_merge(['type' => $type], $data);
+        echo 'data: ' . json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n\n";
+        if (ob_get_level() > 0) {
+            @ob_flush();
+        }
+        @flush();
+    }
+
+    /**
+     * Translates user Tamil/Tanglish input into clear English context for Ollama.
+     */
+    private function normalizeUserQueryForModel(string $userMessage): string {
+        $isTamilScript = (bool)preg_match('/[\x{0B80}-\x{0BFF}]/u', $userMessage);
+        if ($isTamilScript) {
+            $enMeaning = $this->translationService->tamilToEnglish($userMessage);
+            if (!empty($enMeaning) && $enMeaning !== $userMessage) {
+                return "{$userMessage} (English translation: {$enMeaning})";
+            }
+            return $userMessage;
+        }
+        $tanglishMeaning = $this->translationService->normalizeTanglish($userMessage);
+        return $tanglishMeaning !== $userMessage
+            ? "{$userMessage} (Interpreted meaning: {$tanglishMeaning})"
+            : $userMessage;
+    }
+
     public function chat(array $currentUser, array $input): void {
+        $this->handleChatRequest($currentUser, $input, false);
+    }
+
+    /**
+     * POST /api/chat/stream
+     * Live SSE streaming bilingual pet care chat endpoint
+     */
+    public function chatStream(array $currentUser, array $input): void {
+        $this->handleChatRequest($currentUser, $input, true);
+    }
+
+    private function handleChatRequest(array $currentUser, array $input, bool $stream): void {
         $errors = Validator::validate($input, [
             'message' => 'required|min:1',
         ]);
@@ -201,49 +367,24 @@ class ChatController {
         $conversationId = !empty($input['conversation_id']) ? (int)$input['conversation_id'] : null;
 
         $pdo = Database::getConnection();
-
-        // Detect language
+        $langMode = $this->detectLanguageMode($userMessage);
         $detectedLang = $this->detectLanguage($userMessage);
 
-        // Resolve active pet context if available
         $petContext = $this->resolvePetContext($pdo, (int)$currentUser['id'], $petId);
         $actualPetId = $petContext['id'] ?? $petId;
 
-        // Resolve or create conversation session
-        $convTitle = 'Pet Consultation';
-        if ($conversationId !== null) {
-            $checkStmt = $pdo->prepare('SELECT id, title, language FROM chat_conversations WHERE id = :cid AND user_id = :uid');
-            $checkStmt->execute([':cid' => $conversationId, ':uid' => (int)$currentUser['id']]);
-            $conv = $checkStmt->fetch(PDO::FETCH_ASSOC);
-            if (!$conv) {
-                $conversationId = null;
-            } else {
-                $convTitle = $conv['title'];
-            }
+        $conv = $this->resolveOrCreateConversation($pdo, (int)$currentUser['id'], $actualPetId, $conversationId, $userMessage, $detectedLang);
+        $conversationId = $conv['id'];
+        $convTitle = $conv['title'];
+
+        $history = $this->getRecentConversationHistory($pdo, (int)$currentUser['id'], $actualPetId, 6, $conversationId);
+
+        if ($stream) {
+            $this->beginSseStream();
+            $this->emitSseEvent('status', ['message' => 'Understanding your question...']);
         }
 
-        if ($conversationId === null) {
-            $convTitle = $this->generateConversationTitle($userMessage);
-            $createConvStmt = $pdo->prepare('
-                INSERT INTO chat_conversations (user_id, pet_id, title, language, created_at, updated_at)
-                VALUES (:uid, :pid, :title, :lang, NOW(), NOW())
-            ');
-            $createConvStmt->execute([
-                ':uid' => (int)$currentUser['id'],
-                ':pid' => $actualPetId,
-                ':title' => $convTitle,
-                ':lang' => $detectedLang
-            ]);
-            $conversationId = (int)$pdo->lastInsertId();
-        } else {
-            $updConv = $pdo->prepare('UPDATE chat_conversations SET updated_at = NOW() WHERE id = :cid');
-            $updConv->execute([':cid' => $conversationId]);
-        }
-
-        // Fetch recent conversation history for this conversation
-        $history = $this->getRecentConversationHistory($pdo, (int)$currentUser['id'], $actualPetId, 10, $conversationId);
-
-        // Strict Domain Check: Restrict AI responses to pet-related topics only
+        // Strict Domain Check
         if ($this->isUnrelatedToPets($userMessage, $petContext, $history)) {
             $refusal = self::NON_PET_RESPONSE;
             $userMsgId = $this->saveMessageToDb($pdo, [
@@ -263,7 +404,7 @@ class ChatController {
                 'message_type' => 'text'
             ]);
 
-            Response::success([
+            $payload = [
                 'message' => $refusal,
                 'message_id' => $aiMsgId,
                 'user_message_id' => $userMsgId,
@@ -275,11 +416,20 @@ class ChatController {
                 'model' => 'pet-domain-guard',
                 'elapsed_seconds' => 0.01,
                 'timestamp' => date('Y-m-d H:i:s')
-            ], 'Response generated');
+            ];
+
+            if ($stream) {
+                $this->emitSseEvent('done', ['data' => $payload]);
+                exit;
+            }
+            Response::success($payload, 'Response generated');
             return;
         }
 
-        // 2. Perform live internet search if required or requested
+        if ($stream) {
+            $this->emitSseEvent('status', ['message' => "Analyzing {$petContext['name']}'s information..."]);
+        }
+
         $searchResults = [];
         $searchContext = '';
         if ($enableSearch && $this->searchService->needsSearch($userMessage)) {
@@ -288,44 +438,19 @@ class ChatController {
                 $searchResults = $this->searchService->search($searchQuery, 4);
                 $searchContext = $this->searchService->formatSearchContext($searchResults);
             } catch (\Exception $e) {
-                // Non-blocking search fallback
                 $searchResults = [];
             }
         }
 
-        // 3. Normalize & Interpret Input if Tamil Script or Tanglish
-        $processedUserMessage = $userMessage;
-        $isTamilScript = (bool)preg_match('/[\x{0B80}-\x{0BFF}]/u', $userMessage);
-        if ($isTamilScript) {
-            $enMeaning = $this->translationService->tamilToEnglish($userMessage);
-            if (!empty($enMeaning) && $enMeaning !== $userMessage) {
-                $processedUserMessage = "{$userMessage} (English translation: {$enMeaning})";
-            }
-        } else {
-            $tanglishMeaning = $this->translationService->normalizeTanglish($userMessage);
-            if ($tanglishMeaning !== $userMessage) {
-                $processedUserMessage = "{$userMessage} (Interpreted meaning: {$tanglishMeaning})";
-            }
+        $processedUserMessage = $this->normalizeUserQueryForModel($userMessage);
+        $systemPrompt = $this->buildSystemPrompt($petContext, $searchContext, $langMode);
+
+        $messages = [['role' => 'system', 'content' => $systemPrompt]];
+        foreach ($this->buildCompactModelHistory($history, 4) as $compactMsg) {
+            $messages[] = $compactMsg;
         }
-
-        // Build system prompt & message history
-        $systemPrompt = $this->buildSystemPrompt($petContext, $searchContext, $detectedLang);
-
-        $messages = [
-            ['role' => 'system', 'content' => $systemPrompt]
-        ];
-
-        foreach ($history as $h) {
-            $messages[] = [
-                'role' => $h['sender'] === 'user' ? 'user' : 'assistant',
-                'content' => $h['message']
-            ];
-        }
-
-        // Add current user message
         $messages[] = ['role' => 'user', 'content' => $processedUserMessage];
 
-        // 4. Save User Message to Database
         $userMsgId = $this->saveMessageToDb($pdo, [
             'conversation_id' => $conversationId,
             'user_id' => (int)$currentUser['id'],
@@ -335,13 +460,22 @@ class ChatController {
             'message_type' => 'text'
         ]);
 
-        // 5. Generate AI Response using Ollama (CPU mode)
-        $aiResult = $this->ollama->chat($messages);
+        if ($stream) {
+            $this->emitSseEvent('status', ['message' => 'Preparing your answer...']);
+            $startedWriting = false;
+            $aiResult = $this->ollama->chatStream($messages, function (string $delta) use (&$startedWriting) {
+                if (!$startedWriting) {
+                    $startedWriting = true;
+                    $this->emitSseEvent('delta', ['text' => "**English Answer:**\n\n"]);
+                }
+                $this->emitSseEvent('delta', ['text' => $delta]);
+            });
+        } else {
+            $aiResult = $this->ollama->chat($messages);
+        }
 
         if (!$aiResult['success']) {
             $fallbackMessage = "I apologize, but the local AI service is currently unavailable (" . ($aiResult['error'] ?? 'timeout') . "). Please verify that Ollama is running and try again.";
-            
-            // Still save error notification to conversation
             $this->saveMessageToDb($pdo, [
                 'conversation_id' => $conversationId,
                 'user_id' => (int)$currentUser['id'],
@@ -351,38 +485,25 @@ class ChatController {
                 'message_type' => 'error'
             ]);
 
+            if ($stream) {
+                $this->emitSseEvent('error', ['message' => $fallbackMessage]);
+                exit;
+            }
             Response::error($fallbackMessage, 503, [
                 'ollama_error' => $aiResult['error'] ?? 'Service Unavailable'
             ]);
         }
 
         $aiContent = $aiResult['content'];
-
-        // Normalize if the model refused due to domain restrictions
         if ($this->isAiRefusalResponse($aiContent)) {
             $aiContent = self::NON_PET_RESPONSE;
         } else {
-            // Strip any accidental leading disclaimer sentence from an actual pet answer
-            $aiContent = preg_replace('/^I\'m a pet care assistant[^\n.]*[.\n]*/i', '', $aiContent);
-            $aiContent = trim($aiContent);
-
-            // MANDATORY BILINGUAL RESPONSE GENERATION
-            // Strip any raw headers if pre-emitted by model
-            $cleanEn = trim(str_replace(['**English Answer:**', '**English Explanation:**', '**தமிழ் பதில்:**', '**தமிழ் விளக்கம்:**'], '', $aiContent));
-
-            if ($detectedLang === 'ta_meaning') {
-                $tamilExplanation = $this->translationService->englishToTamil($cleanEn);
-                $aiContent = "**English Explanation:**\n\n" . $cleanEn . "\n\n**தமிழ் விளக்கம்:**\n\n" . $tamilExplanation;
-            } else {
-                // Mandatory bilingual for every pet question: English Answer + Accurate Tamil Translation
-                $tamilAnswer = $this->translationService->englishToTamil($cleanEn);
-                $aiContent = "**English Answer:**\n\n" . $cleanEn . "\n\n**தமிழ் பதில்:**\n\n" . $tamilAnswer;
+            if ($stream) {
+                $this->emitSseEvent('status', ['message' => 'Translating answer to Tamil...']);
             }
-
-            $aiContent = OllamaService::deduplicateResponse($aiContent);
+            $aiContent = $this->formatBilingualResponse($aiContent, $langMode);
         }
 
-        // 6. Save AI Response to Database
         $aiMsgId = $this->saveMessageToDb($pdo, [
             'conversation_id' => $conversationId,
             'user_id' => (int)$currentUser['id'],
@@ -393,7 +514,7 @@ class ChatController {
             'sources' => !empty($searchResults) ? json_encode($searchResults) : null
         ]);
 
-        Response::success([
+        $payload = [
             'message' => $aiContent,
             'message_id' => $aiMsgId,
             'user_message_id' => $userMsgId,
@@ -405,7 +526,14 @@ class ChatController {
             'model' => $aiResult['model'] ?? 'qwen3-vl:2b',
             'elapsed_seconds' => $aiResult['elapsed'] ?? 0,
             'timestamp' => date('Y-m-d H:i:s')
-        ], 'Response generated');
+        ];
+
+        if ($stream) {
+            $this->emitSseEvent('done', ['data' => $payload]);
+            exit;
+        }
+
+        Response::success($payload, 'Response generated');
     }
 
     /**
@@ -413,6 +541,17 @@ class ChatController {
      * Multimodal pet condition & wound analysis
      */
     public function analyzeImage(array $currentUser, array $input): void {
+        $this->handleImageAnalysis($currentUser, $input, false);
+    }
+
+    /**
+     * POST /api/chat/image/stream
+     */
+    public function analyzeImageStream(array $currentUser, array $input): void {
+        $this->handleImageAnalysis($currentUser, $input, true);
+    }
+
+    private function handleImageAnalysis(array $currentUser, array $input, bool $stream): void {
         $errors = Validator::validate($input, [
             'image' => 'required',
         ]);
@@ -420,69 +559,71 @@ class ChatController {
             Response::error('Validation failed: image data required', 422, $errors);
         }
 
-        $rawImage = (string)$input['image'];
         $userPrompt = trim((string)($input['prompt'] ?? ''));
         $petId = !empty($input['pet_id']) ? (int)$input['pet_id'] : null;
+        $conversationId = !empty($input['conversation_id']) ? (int)$input['conversation_id'] : null;
 
-        // Clean Base64 format (strip data:image/...;base64, prefix if present)
-        $cleanBase64 = $rawImage;
-        if (preg_match('/^data:image\/(\w+);base64,/', $rawImage, $matches)) {
-            $cleanBase64 = substr($rawImage, strpos($rawImage, ',') + 1);
-        }
-
-        // Validate image size (max 8MB decoded)
-        $decoded = base64_decode($cleanBase64, true);
-        if ($decoded === false) {
-            Response::error('Invalid image base64 data', 422);
-        }
-        $fileSize = strlen($decoded);
-        if ($fileSize > 8 * 1024 * 1024) {
-            Response::error('Image file exceeds the 8 MB maximum limit', 413);
-        }
-
-        // Optionally save uploaded image to disk for user's persistent chat reference
-        $imageFileName = 'chat_' . time() . '_' . bin2hex(random_bytes(6)) . '.jpg';
-        $uploadDir = __DIR__ . '/../../public/uploads/chat/';
-        if (!is_dir($uploadDir)) {
-            mkdir($uploadDir, 0777, true);
-        }
-        file_put_contents($uploadDir . $imageFileName, $decoded);
-        $imageUrl = '/uploads/chat/' . $imageFileName;
+        $media = $this->decodeAndStoreChatImage((string)$input['image'], 'chat_img_');
+        $cleanBase64 = $media['base64'];
+        $imageUrl = $media['url'];
 
         $pdo = Database::getConnection();
         $petContext = $this->resolvePetContext($pdo, (int)$currentUser['id'], $petId);
+        $actualPetId = $petContext['id'] ?? $petId;
+        $convSeed = !empty($userPrompt) ? $userPrompt : "Photo check for {$petContext['name']}";
+        $conv = $this->resolveOrCreateConversation($pdo, (int)$currentUser['id'], $actualPetId, $conversationId, $convSeed, 'en');
+        $conversationId = $conv['id'];
 
-        // Save User Message with Image Reference
         $userMsgId = $this->saveMessageToDb($pdo, [
+            'conversation_id' => $conversationId,
             'user_id' => (int)$currentUser['id'],
-            'pet_id' => $petId,
+            'pet_id' => $actualPetId,
             'sender' => 'user',
             'message' => !empty($userPrompt) ? $userPrompt : 'Uploaded pet image for visual health assessment.',
             'image_url' => $imageUrl,
             'message_type' => 'image_upload'
         ]);
 
-        // Call Ollama Qwen3-VL Multimodal Vision
-        $aiResult = $this->ollama->analyzeImage($cleanBase64, $userPrompt, $petContext);
+        if ($stream) {
+            $this->beginSseStream();
+            $this->emitSseEvent('status', ['message' => 'Examining the uploaded image...']);
+            $startedWriting = false;
+            $aiResult = $this->ollama->analyzeImageStream($cleanBase64, $userPrompt, $petContext, function (string $delta) use (&$startedWriting) {
+                if (!$startedWriting) {
+                    $startedWriting = true;
+                    $this->emitSseEvent('delta', ['text' => "**English Answer:**\n\n"]);
+                }
+                $this->emitSseEvent('delta', ['text' => $delta]);
+            });
+        } else {
+            $aiResult = $this->ollama->analyzeImage($cleanBase64, $userPrompt, $petContext);
+        }
 
         if (!$aiResult['success']) {
-            Response::error("AI Vision analysis failed: " . ($aiResult['error'] ?? 'Service error'), 503);
+            $errMsg = "AI Vision analysis failed: " . ($aiResult['error'] ?? 'Service error');
+            if ($stream) {
+                $this->emitSseEvent('error', ['message' => $errMsg]);
+                exit;
+            }
+            Response::error($errMsg, 503);
         }
 
         $aiContent = $aiResult['content'];
-
         if ($this->isNonPetImageResponse($aiContent)) {
             $aiContent = self::NON_PET_IMAGE_RESPONSE;
             $parsedMeta = null;
         } else {
-            // Extract structured metadata from response
             $parsedMeta = $this->parseVisionResponse($aiContent);
+            if ($stream) {
+                $this->emitSseEvent('status', ['message' => 'Translating visual report to Tamil...']);
+            }
+            $aiContent = $this->formatBilingualResponse($aiContent, 'bilingual');
         }
 
-        // Save AI analysis response
         $aiMsgId = $this->saveMessageToDb($pdo, [
+            'conversation_id' => $conversationId,
             'user_id' => (int)$currentUser['id'],
-            'pet_id' => $petContext['id'] ?? $petId,
+            'pet_id' => $actualPetId,
             'sender' => 'assistant',
             'message' => $aiContent,
             'image_url' => $imageUrl,
@@ -490,16 +631,161 @@ class ChatController {
             'analysis_metadata' => $parsedMeta ? json_encode($parsedMeta) : null
         ]);
 
-        Response::success([
+        $payload = [
             'message' => $aiContent,
             'message_id' => $aiMsgId,
+            'user_message_id' => $userMsgId,
+            'conversation_id' => $conversationId,
+            'conversation_title' => $conv['title'],
             'image_url' => $imageUrl,
             'metadata' => $parsedMeta,
             'pet' => $petContext,
             'model' => $aiResult['model'] ?? 'qwen3-vl:2b',
             'elapsed_seconds' => $aiResult['elapsed'] ?? 0,
             'timestamp' => date('Y-m-d H:i:s')
-        ], 'Image analysis completed');
+        ];
+
+        if ($stream) {
+            $this->emitSseEvent('done', ['data' => $payload]);
+            exit;
+        }
+        Response::success($payload, 'Image analysis completed');
+    }
+
+    /**
+     * POST /api/chat/video
+     * Multimodal pet behavior / health assessment using chronological video keyframes
+     */
+    public function analyzeVideo(array $currentUser, array $input): void {
+        $this->handleVideoAnalysis($currentUser, $input, false);
+    }
+
+    /**
+     * POST /api/chat/video/stream
+     */
+    public function analyzeVideoStream(array $currentUser, array $input): void {
+        $this->handleVideoAnalysis($currentUser, $input, true);
+    }
+
+    private function handleVideoAnalysis(array $currentUser, array $input, bool $stream): void {
+        $rawFrameGrid = (string)($input['storyboard_image'] ?? ($input['image'] ?? ''));
+        if (empty(trim($rawFrameGrid))) {
+            Response::error('Validation failed: extracted video frames image required', 422);
+        }
+
+        $videoSizeBytes = (int)($input['video_size_bytes'] ?? 0);
+        if ($videoSizeBytes > 50 * 1024 * 1024) {
+            Response::error('Video file exceeds the 50 MB maximum upload limit.', 413);
+        }
+
+        $frameCount = max(1, min(6, (int)($input['frame_count'] ?? 4)));
+        $durationSeconds = max(0.0, (float)($input['duration_seconds'] ?? 0.0));
+        $userPrompt = trim((string)($input['prompt'] ?? ''));
+        $petId = !empty($input['pet_id']) ? (int)$input['pet_id'] : null;
+        $conversationId = !empty($input['conversation_id']) ? (int)$input['conversation_id'] : null;
+
+        $media = $this->decodeAndStoreChatImage($rawFrameGrid, 'chat_vid_');
+        $cleanBase64 = $media['base64'];
+        $imageUrl = $media['url'];
+
+        $pdo = Database::getConnection();
+        $petContext = $this->resolvePetContext($pdo, (int)$currentUser['id'], $petId);
+        $actualPetId = $petContext['id'] ?? $petId;
+        $convSeed = !empty($userPrompt) ? $userPrompt : "Video check for {$petContext['name']}";
+        $conv = $this->resolveOrCreateConversation($pdo, (int)$currentUser['id'], $actualPetId, $conversationId, $convSeed, 'en');
+        $conversationId = $conv['id'];
+
+        $durationText = $durationSeconds > 0 ? round($durationSeconds, 1) . 's' : 'clip';
+        $userDisplay = !empty($userPrompt)
+            ? $userPrompt
+            : "Uploaded pet video ({$durationText}, {$frameCount} keyframes) for health and movement assessment.";
+
+        $userMsgId = $this->saveMessageToDb($pdo, [
+            'conversation_id' => $conversationId,
+            'user_id' => (int)$currentUser['id'],
+            'pet_id' => $actualPetId,
+            'sender' => 'user',
+            'message' => $userDisplay,
+            'image_url' => $imageUrl,
+            'message_type' => 'video_upload'
+        ]);
+
+        if ($stream) {
+            $this->beginSseStream();
+            $this->emitSseEvent('status', ['message' => 'Analyzing extracted video frames...']);
+            $startedWriting = false;
+            $aiResult = $this->ollama->analyzeVideoFramesStream(
+                $cleanBase64,
+                $userPrompt,
+                $petContext,
+                $frameCount,
+                $durationSeconds,
+                function (string $delta) use (&$startedWriting) {
+                    if (!$startedWriting) {
+                        $startedWriting = true;
+                        $this->emitSseEvent('delta', ['text' => "**English Answer:**\n\n"]);
+                    }
+                    $this->emitSseEvent('delta', ['text' => $delta]);
+                }
+            );
+        } else {
+            $aiResult = $this->ollama->analyzeVideoFrames($cleanBase64, $userPrompt, $petContext, $frameCount, $durationSeconds);
+        }
+
+        if (!$aiResult['success']) {
+            $errMsg = "AI Video frame analysis failed: " . ($aiResult['error'] ?? 'Service error');
+            if ($stream) {
+                $this->emitSseEvent('error', ['message' => $errMsg]);
+                exit;
+            }
+            Response::error($errMsg, 503);
+        }
+
+        $aiContent = $aiResult['content'];
+        if ($this->isNonPetImageResponse($aiContent)) {
+            $aiContent = self::NON_PET_IMAGE_RESPONSE;
+            $parsedMeta = null;
+        } else {
+            if (stripos($aiContent, 'cannot replace') === false && stripos($aiContent, 'still frames') === false) {
+                $aiContent .= "\n\nNote: This review evaluated {$frameCount} still video frames without audio and cannot replace an in-person veterinary physical examination.";
+            }
+            $parsedMeta = $this->parseVisionResponse($aiContent);
+            if ($stream) {
+                $this->emitSseEvent('status', ['message' => 'Translating video report to Tamil...']);
+            }
+            $aiContent = $this->formatBilingualResponse($aiContent, 'bilingual');
+        }
+
+        $aiMsgId = $this->saveMessageToDb($pdo, [
+            'conversation_id' => $conversationId,
+            'user_id' => (int)$currentUser['id'],
+            'pet_id' => $actualPetId,
+            'sender' => 'assistant',
+            'message' => $aiContent,
+            'image_url' => $imageUrl,
+            'message_type' => 'video_analysis',
+            'analysis_metadata' => $parsedMeta ? json_encode($parsedMeta) : null
+        ]);
+
+        $payload = [
+            'message' => $aiContent,
+            'message_id' => $aiMsgId,
+            'user_message_id' => $userMsgId,
+            'conversation_id' => $conversationId,
+            'conversation_title' => $conv['title'],
+            'image_url' => $imageUrl,
+            'metadata' => $parsedMeta,
+            'pet' => $petContext,
+            'model' => $aiResult['model'] ?? 'qwen3-vl:2b',
+            'elapsed_seconds' => $aiResult['elapsed'] ?? 0,
+            'timestamp' => date('Y-m-d H:i:s')
+        ];
+
+        if ($stream) {
+            $this->emitSseEvent('done', ['data' => $payload]);
+            exit;
+        }
+        Response::success($payload, 'Video analysis completed');
     }
 
     /**
@@ -776,19 +1062,22 @@ CORE RULES:
 - Always refer directly to {$petName} by name in the first sentence of your response (e.g. 'For {$petName}...').
 - Never invent information about {$petName} outside the provided profile.
 
-2. ANSWER QUALITY:
-- Give a direct, helpful answer first.
-- Clearly explain the reasons and possible causes.
-- Provide 3-4 safe, actionable home care recommendations using bullet points.
-- Highlight warning signs and state clearly when to consult a veterinarian.
-- Never claim a definitive clinical diagnosis without an in-person veterinary physical exam.
+2. ANSWER STRUCTURE & COMPLETENESS (IMPORTANT):
+- Answer the user's complete question clearly without cutting off mid-thought or giving shallow 1-2 line replies.
+- For simple care or general questions, keep the reply focused and well-organized: Direct Answer, clear Explanation, and 3-4 practical Recommendations.
+- For medical, symptom, diet, or complex health questions, structure clearly with short headings or bullets covering:
+  * Direct Answer
+  * Explanation & Possible Causes
+  * Symptoms to Observe
+  * Recommended Care
+  * When to Contact a Veterinarian
+- Never claim a definitive medical diagnosis without an in-person veterinary physical examination.
+- Highlight urgent red flags if emergency symptoms exist.
 
 3. LANGUAGE & CLARITY (CRITICAL):
-- Always generate your response exclusively in simple, plain, clear English.
-- Even if the user asked in Tamil or Tanglish, or requested Tamil output, write your answer entirely in simple English so it can be translated into accurate Tamil.
-- Use short paragraphs, bullet points, and plain explanations.
-- Never repeat sentences, paragraphs, or explanations.
-- Never output your internal thinking, reasoning process, or <think> tags. Output only the final assistant response.";
+- Always write exclusively in simple, natural, clear English (even if the user wrote in Tamil or Tanglish — our translator will generate the matching Tamil section automatically).
+- Use short paragraphs and concise bullets. Never repeat sentences, paragraphs, or warnings.
+- Never output internal reasoning or <think> tags. Output only the clean final answer.";
 
         if ($lang === 'ta_meaning') {
             $prompt .= "\n\nTAMIL MEANING REQUEST:
@@ -960,8 +1249,16 @@ Explain the term in simple, plain English and its importance for pet health and 
     }
 
     private function isNonPetImageResponse(string $text): bool {
-        $lower = mb_strtolower($text, 'UTF-8');
-        if (str_contains($lower, "only analyze pet-related images") || 
+        $trimmed = trim($text);
+        if ($trimmed === '') {
+            return false;
+        }
+        // Never discard a genuine multi-section clinical analysis
+        if (preg_match('/(?:1\.\s*Pet Identification|2\.\s*Image Observations|3\.\s*Possible Health Conditions)/i', $trimmed)) {
+            return false;
+        }
+        $lower = mb_strtolower($trimmed, 'UTF-8');
+        if (str_contains($lower, "only analyze pet-related images") ||
             str_contains($lower, "does not appear to be a pet") ||
             str_contains($lower, "does not show a pet") ||
             str_contains($lower, "no animal or pet") ||
@@ -1015,44 +1312,45 @@ Explain the term in simple, plain English and its importance for pet health and 
             'pet_type' => '',
             'observations' => '',
             'possible_conditions' => '',
-            'severity' => 'Moderate',
-            'confidence' => 'Moderate',
+            'severity' => 'Moderate concern',
+            'confidence' => 'Visual preliminary review',
             'recommended_care' => '',
             'vet_recommendation' => ''
         ];
 
-        // Flexible multi-format regex matching
-        if (preg_match('/(?:Pet type|Animal identified|Animal type|Species)[:\s*-]+([^\n\r]+)/i', $aiText, $m)) {
-            $meta['pet_type'] = trim($m[1], " *-\t");
-        }
-        if (preg_match('/(?:Visible observations?|Observations?|Physical signs?|Visible appearance)[:\s*-]+([^\n\r]+)/i', $aiText, $m)) {
-            $meta['observations'] = trim($m[1], " *-\t");
-        }
-        if (preg_match('/(?:Possible conditions?|Potential conditions?|Differential diagnoses?|Conditions?)[:\s*-]+([^\n\r]+)/i', $aiText, $m)) {
-            $meta['possible_conditions'] = trim($m[1], " *-\t");
-        }
-        if (preg_match('/(?:Severity(?: level)?)[:\s*-]+([^\n\r]+)/i', $aiText, $m)) {
-            $meta['severity'] = trim($m[1], " *-\t");
-        }
-        if (preg_match('/(?:Confidence(?: level)?)[:\s*-]+([^\n\r]+)/i', $aiText, $m)) {
-            $meta['confidence'] = trim($m[1], " *-\t");
-        }
-        if (preg_match('/(?:Recommended care|Care recommendations?|First aid|Home care)[:\s*-]+([^\n\r]+)/i', $aiText, $m)) {
-            $meta['recommended_care'] = trim($m[1], " *-\t");
-        }
-        if (preg_match('/(?:When to visit.*|Veterinary recommendation|Seek vet care|Visit a vet)[:\s*-]+([^\n\r]+)/i', $aiText, $m)) {
-            $meta['vet_recommendation'] = trim($m[1], " *-\t");
+        // Parse from English section only
+        $englishText = $aiText;
+        $tamilPos = mb_strpos($englishText, '**தமிழ் பதில்:**');
+        if ($tamilPos !== false) {
+            $englishText = mb_substr($englishText, 0, $tamilPos);
         }
 
-        // If pet_type is still empty, infer from animal keywords
+        $sectionPatterns = [
+            'pet_type' => '/(?:^|\n)\s*(?:\d+\.\s*)?(?:\*\*)?(?:Pet Identification|Pet type|Animal identified|Animal type|Species)(?:\*\*)?\s*[:\-]\s*(.*?)(?=\n\s*(?:\d+\.\s*)?(?:\*\*)?(?:Image Observations|Visible observations?|Observations?|Possible Health Conditions|Possible conditions?|Severity|Recommended Actions|Recommended care|Veterinary Advice|When to visit|$)|\z)/is',
+            'observations' => '/(?:^|\n)\s*(?:\d+\.\s*)?(?:\*\*)?(?:Image Observations|Visible observations?|Observations?|Physical signs?|Visible appearance)(?:\*\*)?\s*[:\-]\s*(.*?)(?=\n\s*(?:\d+\.\s*)?(?:\*\*)?(?:Possible Health Conditions|Possible conditions?|Potential conditions?|Severity|Recommended Actions|Recommended care|Veterinary Advice|$)|\z)/is',
+            'possible_conditions' => '/(?:^|\n)\s*(?:\d+\.\s*)?(?:\*\*)?(?:Possible Health Conditions|Possible conditions?|Potential conditions?|Differential diagnoses?|Conditions?)(?:\*\*)?\s*[:\-]\s*(.*?)(?=\n\s*(?:\d+\.\s*)?(?:\*\*)?(?:Severity|Recommended Actions|Recommended care|Veterinary Advice|$)|\z)/is',
+            'severity' => '/(?:^|\n)\s*(?:\d+\.\s*)?(?:\*\*)?(?:Severity(?: level)?)(?:\*\*)?\s*[:\-]\s*(.*?)(?=\n\s*(?:\d+\.\s*)?(?:\*\*)?(?:Confidence|Recommended Actions|Recommended care|Veterinary Advice|$)|\z)/is',
+            'recommended_care' => '/(?:^|\n)\s*(?:\d+\.\s*)?(?:\*\*)?(?:Recommended Actions|Recommended care|Care recommendations?|First aid|Home care)(?:\*\*)?\s*[:\-]\s*(.*?)(?=\n\s*(?:\d+\.\s*)?(?:\*\*)?(?:Veterinary Advice|When to visit|Seek vet care|$)|\z)/is',
+            'vet_recommendation' => '/(?:^|\n)\s*(?:\d+\.\s*)?(?:\*\*)?(?:Veterinary Advice|When to visit[^\n:]*|Veterinary recommendation|Seek vet care)(?:\*\*)?\s*[:\-]\s*(.*?)(?=\z)/is',
+        ];
+
+        foreach ($sectionPatterns as $field => $regex) {
+            if (preg_match($regex, $englishText, $m)) {
+                $val = trim(preg_replace('/\s+/', ' ', strip_tags($m[1])), " *-\t\r\n");
+                if ($val !== '') {
+                    $meta[$field] = mb_strlen($val) > 320 ? mb_substr($val, 0, 317) . '...' : $val;
+                }
+            }
+        }
+
         if (empty($meta['pet_type'])) {
-            if (preg_match('/\b(dog|canine|puppy|beagle|retriever|shepherd)\b/i', $aiText)) {
+            if (preg_match('/\b(dog|canine|puppy|beagle|retriever|shepherd)\b/i', $englishText)) {
                 $meta['pet_type'] = 'Dog / Canine';
-            } elseif (preg_match('/\b(cat|feline|kitten)\b/i', $aiText)) {
+            } elseif (preg_match('/\b(cat|feline|kitten)\b/i', $englishText)) {
                 $meta['pet_type'] = 'Cat / Feline';
-            } elseif (preg_match('/\b(rabbit|bunny)\b/i', $aiText)) {
+            } elseif (preg_match('/\b(rabbit|bunny)\b/i', $englishText)) {
                 $meta['pet_type'] = 'Rabbit';
-            } elseif (preg_match('/\b(bird|parrot)\b/i', $aiText)) {
+            } elseif (preg_match('/\b(bird|parrot)\b/i', $englishText)) {
                 $meta['pet_type'] = 'Bird';
             }
         }

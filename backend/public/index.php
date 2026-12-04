@@ -449,8 +449,24 @@ try {
         (new ChatController())->chat($user, $input);
     }
 
+    if ($requestMethod === 'POST' && $uri === '/api/chat/stream') {
+        (new ChatController())->chatStream($user, $input);
+    }
+
     if ($requestMethod === 'POST' && $uri === '/api/chat/image') {
         (new ChatController())->analyzeImage($user, $input);
+    }
+
+    if ($requestMethod === 'POST' && $uri === '/api/chat/image/stream') {
+        (new ChatController())->analyzeImageStream($user, $input);
+    }
+
+    if ($requestMethod === 'POST' && $uri === '/api/chat/video') {
+        (new ChatController())->analyzeVideo($user, $input);
+    }
+
+    if ($requestMethod === 'POST' && $uri === '/api/chat/video/stream') {
+        (new ChatController())->analyzeVideoStream($user, $input);
     }
 
     if ($requestMethod === 'POST' && $uri === '/api/nutrition') {

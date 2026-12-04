@@ -674,8 +674,33 @@ data class ChatImageRequest(
 data class ChatImageResponseDto(
     @SerializedName("message") val message: String,
     @SerializedName("message_id") val messageId: Int? = null,
+    @SerializedName("user_message_id") val userMessageId: Int? = null,
     @SerializedName("image_url") val imageUrl: String? = null,
     @SerializedName("conversation_id") val conversationId: Int? = null,
+    @SerializedName("conversation_title") val conversationTitle: String? = null,
+    @SerializedName("metadata") val metadata: VisionMetadataDto? = null,
+    @SerializedName("model") val model: String? = null,
+    @SerializedName("elapsed_seconds") val elapsedSeconds: Double? = null,
+    @SerializedName("timestamp") val timestamp: String? = null
+)
+
+data class ChatVideoRequest(
+    @SerializedName("storyboard_image") val storyboardImageBase64: String,
+    @SerializedName("prompt") val prompt: String = "",
+    @SerializedName("pet_id") val petId: Int? = null,
+    @SerializedName("conversation_id") val conversationId: Int? = null,
+    @SerializedName("frame_count") val frameCount: Int = 4,
+    @SerializedName("duration_seconds") val durationSeconds: Float = 0f,
+    @SerializedName("video_size_bytes") val videoSizeBytes: Long = 0L
+)
+
+data class ChatVideoResponseDto(
+    @SerializedName("message") val message: String,
+    @SerializedName("message_id") val messageId: Int? = null,
+    @SerializedName("user_message_id") val userMessageId: Int? = null,
+    @SerializedName("image_url") val imageUrl: String? = null,
+    @SerializedName("conversation_id") val conversationId: Int? = null,
+    @SerializedName("conversation_title") val conversationTitle: String? = null,
     @SerializedName("metadata") val metadata: VisionMetadataDto? = null,
     @SerializedName("model") val model: String? = null,
     @SerializedName("elapsed_seconds") val elapsedSeconds: Double? = null,

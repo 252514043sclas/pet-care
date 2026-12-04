@@ -9,7 +9,8 @@ class TranslationService {
 
     /**
      * Translates English pet care response into natural, grammatically correct Tamil.
-     * Preserves markdown formatting: headers, bold text, bullet points, numbers.
+     * Preserves markdown formatting (headers, bold labels, bullet points, numbered sections)
+     * using bounded parallel requests for low latency.
      */
     public function englishToTamil(string $englishText): string {
         $text = trim($englishText);
@@ -17,42 +18,208 @@ class TranslationService {
             return '';
         }
 
-        // Split into paragraphs to preserve structure
         $paragraphs = preg_split("/(\r\n|\n|\r){2,}/u", $text);
-        $translatedParagraphs = [];
+        $lineJobs = [];
+        $parsedStructure = [];
 
-        foreach ($paragraphs as $para) {
+        foreach ($paragraphs as $pIdx => $para) {
             $trimmed = trim($para);
             if (empty($trimmed)) continue;
 
-            // Check if this paragraph is a list with bullet points
             $lines = explode("\n", $trimmed);
-            $transLines = [];
+            $paraItems = [];
 
             foreach ($lines as $line) {
                 $trimLine = trim($line);
                 if (empty($trimLine)) continue;
 
-                // Detect prefix like "- ", "* ", "1. ", "2. ", "• "
+                // Preserve markdown list prefixes (-, *, 1., •) while translating body text
                 if (preg_match('/^(\s*[-*•]\s+|\s*\d+\.\s+)(.*)$/u', $trimLine, $m)) {
                     $prefix = $m[1];
-                    $content = $m[2];
-                    $transContent = $this->translateText($content, 'en', 'ta');
-                    $transLines[] = $prefix . $transContent;
+                    $content = trim($m[2]);
                 } else {
-                    $transLines[] = $this->translateText($trimLine, 'en', 'ta');
+                    $prefix = '';
+                    $content = $trimLine;
                 }
+
+                if ($content === '') {
+                    continue;
+                }
+
+                $segments = $this->splitLongSegment($content, 360);
+                $segKeys = [];
+                foreach ($segments as $seg) {
+                    $cacheKey = md5($seg);
+                    if (!isset($lineJobs[$cacheKey])) {
+                        $lineJobs[$cacheKey] = $seg;
+                    }
+                    $segKeys[] = $cacheKey;
+                }
+
+                $paraItems[] = [
+                    'prefix' => $prefix,
+                    'keys' => $segKeys
+                ];
             }
 
+            if (!empty($paraItems)) {
+                $parsedStructure[] = $paraItems;
+            }
+        }
+
+        // Translate all unique segments in parallel batches
+        $translatedMap = $this->translateBatch($lineJobs, 'en', 'ta');
+
+        $translatedParagraphs = [];
+        foreach ($parsedStructure as $paraItems) {
+            $transLines = [];
+            foreach ($paraItems as $item) {
+                $parts = [];
+                foreach ($item['keys'] as $key) {
+                    $parts[] = $translatedMap[$key] ?? ($lineJobs[$key] ?? '');
+                }
+                $transLines[] = $item['prefix'] . trim(implode(' ', $parts));
+            }
             $translatedParagraphs[] = implode("\n", $transLines);
         }
 
         $fullTamil = implode("\n\n", $translatedParagraphs);
-
-        // Terminology refinement
         $fullTamil = $this->refineTamilPetTerms($fullTamil);
 
-        return trim($fullTamil);
+        return OllamaService::deduplicateResponse($fullTamil);
+    }
+
+    /**
+     * Splits overly long paragraphs into <= maxLen segments at sentence boundaries.
+     */
+    private function splitLongSegment(string $text, int $maxLen = 360): array {
+        if (mb_strlen($text) <= $maxLen) {
+            return [$text];
+        }
+
+        $sentences = preg_split('/(?<=[.!?।॥])\s+/u', $text);
+        if (count($sentences) <= 1) {
+            return [$text];
+        }
+
+        $batches = [];
+        $current = '';
+        foreach ($sentences as $s) {
+            $s = trim($s);
+            if ($s === '') continue;
+            if ($current === '') {
+                $current = $s;
+            } elseif (mb_strlen($current . ' ' . $s) <= $maxLen) {
+                $current .= ' ' . $s;
+            } else {
+                $batches[] = $current;
+                $current = $s;
+            }
+        }
+        if ($current !== '') {
+            $batches[] = $current;
+        }
+        return $batches;
+    }
+
+    /**
+     * Executes translations concurrently via curl_multi (capped concurrency) with Lingva fallback.
+     *
+     * @param array<string,string> $items Map of key => source text
+     * @return array<string,string> Map of key => translated text
+     */
+    private function translateBatch(array $items, string $from, string $to): array {
+        if (empty($items)) {
+            return [];
+        }
+
+        if (count($items) === 1) {
+            $k = array_key_first($items);
+            return [$k => $this->translateSingleQuery($items[$k], $from, $to)];
+        }
+
+        $results = [];
+        $chunks = array_chunk($items, 6, true);
+
+        foreach ($chunks as $chunk) {
+            $mh = curl_multi_init();
+            $handles = [];
+
+            foreach ($chunk as $key => $text) {
+                $url = 'https://api.mymemory.translated.net/get?q=' . urlencode($text) . '&langpair=' . urlencode("{$from}|{$to}") . '&de=' . urlencode(self::MYMEMORY_EMAIL);
+                $ch = curl_init($url);
+                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+                curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 2);
+                curl_setopt($ch, CURLOPT_TIMEOUT, 4);
+                curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+                curl_setopt($ch, CURLOPT_USERAGENT, 'PetCareAssistant/2.0');
+                curl_multi_add_handle($mh, $ch);
+                $handles[$key] = $ch;
+            }
+
+            $running = null;
+            do {
+                $status = curl_multi_exec($mh, $running);
+                if ($running) {
+                    curl_multi_select($mh, 0.2);
+                }
+            } while ($running > 0 && $status === CURLM_OK);
+
+            $needsFallback = [];
+            foreach ($handles as $key => $ch) {
+                $raw = curl_multi_getcontent($ch);
+                $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                curl_multi_remove_handle($mh, $ch);
+                curl_close($ch);
+
+                $translated = null;
+                if ($code === 200 && !empty($raw)) {
+                    $json = json_decode($raw, true);
+                    $candidate = trim((string)($json['responseData']['translatedText'] ?? ''));
+                    if (
+                        !empty($candidate) &&
+                        stripos($candidate, 'MYMEMORY WARNING') === false &&
+                        stripos($candidate, 'QUERY LENGTH LIMIT') === false
+                    ) {
+                        $translated = $candidate;
+                    }
+                }
+
+                if ($translated !== null) {
+                    $results[$key] = $translated;
+                } else {
+                    $needsFallback[$key] = $chunk[$key];
+                }
+            }
+            curl_multi_close($mh);
+
+            foreach ($needsFallback as $key => $text) {
+                $results[$key] = $this->translateLingvaOrKeep($text, $from, $to);
+            }
+        }
+
+        return $results;
+    }
+
+    private function translateLingvaOrKeep(string $text, string $from, string $to): string {
+        $lingvaUrl = 'https://lingva.ml/api/v1/' . urlencode($from) . '/' . urlencode($to) . '/' . urlencode($text);
+        $ch2 = curl_init($lingvaUrl);
+        curl_setopt($ch2, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch2, CURLOPT_CONNECTTIMEOUT, 2);
+        curl_setopt($ch2, CURLOPT_TIMEOUT, 3);
+        curl_setopt($ch2, CURLOPT_SSL_VERIFYPEER, false);
+        $raw2 = curl_exec($ch2);
+        $code2 = curl_getinfo($ch2, CURLINFO_HTTP_CODE);
+        curl_close($ch2);
+
+        if ($code2 === 200 && !empty($raw2)) {
+            $json2 = json_decode($raw2, true);
+            if (!empty($json2['translation'])) {
+                return trim((string)$json2['translation']);
+            }
+        }
+
+        return $text;
     }
 
     /**

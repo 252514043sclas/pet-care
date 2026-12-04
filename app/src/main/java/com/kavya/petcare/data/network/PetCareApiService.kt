@@ -469,6 +469,11 @@ interface PetCareApiService {
         @Body request: ChatImageRequest
     ): Response<ApiResponse<ChatImageResponseDto>>
 
+    @POST("chat/video")
+    suspend fun sendChatVideoAnalysis(
+        @Body request: ChatVideoRequest
+    ): Response<ApiResponse<ChatVideoResponseDto>>
+
     @POST("nutrition")
     suspend fun getNutritionGuidance(
         @Body request: NutritionRequest

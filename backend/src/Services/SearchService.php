@@ -33,9 +33,7 @@ class SearchService {
         $searchTriggers = [
             'recent', 'latest', 'current', 'news', 'outbreak', 'recall',
             'new treatment', 'update', 'study', 'research', 'fda',
-            'disease', 'symptom', 'toxic', 'poison', 'medicine', 'drug',
-            'can eat', 'is safe', 'parvovirus', 'distemper', 'ticks', 'lyme',
-            'vaccine schedule', 'vet guideline', 'search', 'find online'
+            'vet guideline', 'search online', 'find online', 'latest study'
         ];
 
         foreach ($searchTriggers as $trigger) {
@@ -166,7 +164,8 @@ class SearchService {
 
         $ch = curl_init($searchUrl);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 6);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 2);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 2);
         curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
         curl_setopt($ch, CURLOPT_USERAGENT, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
         $html = curl_exec($ch);

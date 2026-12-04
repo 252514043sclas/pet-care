@@ -7,6 +7,9 @@ import com.kavya.petcare.data.network.PetCareApiService
 import com.kavya.petcare.data.session.SessionManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 
 class PetCareRepository(private val context: Context) {
 
@@ -1414,6 +1417,194 @@ class PetCareRepository(private val context: Context) {
             } else {
                 val errorMsg = parseErrorMessage(response, "AI image analysis failed")
                 Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun sendChatVideo(
+        storyboardBase64: String,
+        prompt: String,
+        petId: Int?,
+        conversationId: Int? = null,
+        frameCount: Int = 4,
+        durationSeconds: Float = 0f,
+        videoSizeBytes: Long = 0L
+    ): Result<ChatVideoResponseDto> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.sendChatVideoAnalysis(
+                ChatVideoRequest(
+                    storyboardImageBase64 = storyboardBase64,
+                    prompt = prompt,
+                    petId = petId,
+                    conversationId = conversationId,
+                    frameCount = frameCount,
+                    durationSeconds = durationSeconds,
+                    videoSizeBytes = videoSizeBytes
+                )
+            )
+            if (response.isSuccessful && response.body()?.success == true && response.body()?.data != null) {
+                Result.success(response.body()!!.data!!)
+            } else {
+                val errorMsg = parseErrorMessage(response, "AI video frame analysis failed")
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun streamChatMessage(
+        message: String,
+        petId: Int?,
+        enableSearch: Boolean = true,
+        conversationId: Int? = null,
+        onStatus: (String) -> Unit,
+        onDelta: (String) -> Unit
+    ): Result<ChatResponseDto> {
+        val gson = com.google.gson.Gson()
+        val bodyJson = gson.toJson(
+            ChatRequest(
+                message = message,
+                petId = petId,
+                enableSearch = enableSearch,
+                conversationId = conversationId
+            )
+        )
+        return executeSseStream("chat/stream", bodyJson, onStatus, onDelta).mapCatching { dataObj ->
+            gson.fromJson(dataObj, ChatResponseDto::class.java)
+        }
+    }
+
+    suspend fun streamChatImage(
+        imageBase64: String,
+        prompt: String,
+        petId: Int?,
+        conversationId: Int? = null,
+        onStatus: (String) -> Unit,
+        onDelta: (String) -> Unit
+    ): Result<ChatImageResponseDto> {
+        val gson = com.google.gson.Gson()
+        val bodyJson = gson.toJson(
+            ChatImageRequest(
+                imageBase64 = imageBase64,
+                prompt = prompt,
+                petId = petId,
+                conversationId = conversationId
+            )
+        )
+        return executeSseStream("chat/image/stream", bodyJson, onStatus, onDelta).mapCatching { dataObj ->
+            gson.fromJson(dataObj, ChatImageResponseDto::class.java)
+        }
+    }
+
+    suspend fun streamChatVideo(
+        storyboardBase64: String,
+        prompt: String,
+        petId: Int?,
+        conversationId: Int? = null,
+        frameCount: Int = 4,
+        durationSeconds: Float = 0f,
+        videoSizeBytes: Long = 0L,
+        onStatus: (String) -> Unit,
+        onDelta: (String) -> Unit
+    ): Result<ChatVideoResponseDto> {
+        val gson = com.google.gson.Gson()
+        val bodyJson = gson.toJson(
+            ChatVideoRequest(
+                storyboardImageBase64 = storyboardBase64,
+                prompt = prompt,
+                petId = petId,
+                conversationId = conversationId,
+                frameCount = frameCount,
+                durationSeconds = durationSeconds,
+                videoSizeBytes = videoSizeBytes
+            )
+        )
+        return executeSseStream("chat/video/stream", bodyJson, onStatus, onDelta).mapCatching { dataObj ->
+            gson.fromJson(dataObj, ChatVideoResponseDto::class.java)
+        }
+    }
+
+    private suspend fun executeSseStream(
+        relativeEndpoint: String,
+        jsonPayload: String,
+        onStatus: (String) -> Unit,
+        onDelta: (String) -> Unit
+    ): Result<com.google.gson.JsonObject> = withContext(Dispatchers.IO) {
+        try {
+            val baseUrl = NetworkConfig.getCurrentBaseUrl(context).trimEnd('/')
+            val fullUrl = "$baseUrl/$relativeEndpoint"
+            val mediaType = "application/json; charset=utf-8".toMediaType()
+            val body = jsonPayload.toRequestBody(mediaType)
+            val request = Request.Builder()
+                .url(fullUrl)
+                .post(body)
+                .build()
+
+            NetworkConfig.getStreamingClient(context).newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val errText = response.body?.string()
+                    val msg = try {
+                        com.google.gson.JsonParser.parseString(errText.orEmpty())
+                            .asJsonObject.get("message")?.asString
+                    } catch (_: Exception) {
+                        null
+                    }
+                    return@withContext Result.failure(Exception(msg ?: "AI server error (${response.code})"))
+                }
+
+                val source = response.body?.source()
+                    ?: return@withContext Result.failure(Exception("Empty AI response stream"))
+
+                var donePayload: com.google.gson.JsonObject? = null
+                var streamError: String? = null
+
+                while (!source.exhausted()) {
+                    val line = source.readUtf8Line() ?: break
+                    val trimmed = line.trim()
+                    if (!trimmed.startsWith("data:")) continue
+                    val jsonStr = trimmed.removePrefix("data:").trim()
+                    if (jsonStr.isEmpty()) continue
+
+                    val obj = try {
+                        com.google.gson.JsonParser.parseString(jsonStr).asJsonObject
+                    } catch (_: Exception) {
+                        null
+                    } ?: continue
+
+                    when (obj.get("type")?.asString) {
+                        "status" -> {
+                            val msg = obj.get("message")?.asString.orEmpty()
+                            if (msg.isNotEmpty()) {
+                                withContext(Dispatchers.Main) { onStatus(msg) }
+                            }
+                        }
+                        "delta" -> {
+                            val delta = obj.get("text")?.asString.orEmpty()
+                            if (delta.isNotEmpty()) {
+                                withContext(Dispatchers.Main) { onDelta(delta) }
+                            }
+                        }
+                        "done" -> {
+                            if (obj.has("data") && obj.get("data").isJsonObject) {
+                                donePayload = obj.getAsJsonObject("data")
+                            }
+                        }
+                        "error" -> {
+                            streamError = obj.get("message")?.asString ?: "AI streaming error"
+                        }
+                    }
+                }
+
+                if (streamError != null) {
+                    Result.failure(Exception(streamError))
+                } else if (donePayload != null) {
+                    Result.success(donePayload)
+                } else {
+                    Result.failure(Exception("Response stream ended unexpectedly"))
+                }
             }
         } catch (e: Exception) {
             Result.failure(Exception(formatNetworkError(e)))
