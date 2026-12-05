@@ -1,0 +1,75 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Tamil", system-ui, -apple-system, sans-serif;
+
+  --color-emerald-dark: #0b3327;
+  --color-emerald-primary: #135343;
+  --color-mint-sage: #289a8c;
+  --color-mint-light: #38b2ac;
+  --color-mint-soft: #e8f5f2;
+
+  --color-soft-bg: #f7faf8;
+  --color-warm-pearl: #ffffff;
+  --color-border-subtle: #e3ebe6;
+
+  --color-amber-accent: #f59e0b;
+  --color-amber-soft: #fef3c7;
+  --color-alert-rose: #e63946;
+  --color-alert-rose-soft: #ffebee;
+  --color-sky-blue: #2563eb;
+  --color-sky-soft: #eff6ff;
+  --color-lavender-accent: #7c3aed;
+  --color-lavender-soft: #f5f3ff;
+
+  --color-ink-primary: #11201a;
+  --color-ink-secondary: #4c5e57;
+  --color-ink-muted: #8a9a92;
+}
+
+.dark {
+  --color-emerald-dark: #6ee7b7;
+  --color-emerald-primary: #34d399;
+  --color-mint-sage: #2dd4bf;
+  --color-mint-light: #5eead4;
+  --color-mint-soft: #132a24;
+
+  --color-soft-bg: #0b1411;
+  --color-warm-pearl: #111f1a;
+  --color-border-subtle: #1f352d;
+
+  --color-ink-primary: #ecfdf5;
+  --color-ink-secondary: #a7c4b8;
+  --color-ink-muted: #6b8a7e;
+}
+
+html {
+  font-family: var(--font-sans);
+}
+
+html[data-font-size="small"] {
+  font-size: 14px;
+}
+
+html[data-font-size="normal"] {
+  font-size: 16px;
+}
+
+html[data-font-size="large"] {
+  font-size: 18px;
+}
+
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-slide-up {
+  animation: fadeSlideUp 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
