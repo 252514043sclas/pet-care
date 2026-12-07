@@ -5,15 +5,10 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -25,6 +20,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -43,6 +43,7 @@ import com.kavya.petcare.ui.*
 import com.kavya.petcare.ui.components.PetAvatar
 import com.kavya.petcare.ui.components.UserAvatar
 import com.kavya.petcare.ui.theme.PetCareTheme
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 class HomeDashboardActivity : ComponentActivity() {
@@ -106,13 +107,24 @@ fun MainSlidingDashboardScreen(
     onNavigateSettings: () -> Unit
 ) {
     val pagerState = rememberPagerState(pageCount = { 5 })
+    val aiChatViewModel: AIChatViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
+    var selectedTab by remember { mutableIntStateOf(0) }
     val coroutineScope = rememberCoroutineScope()
     var showExitDialog by remember { mutableStateOf(false) }
 
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.targetPage }
+            .distinctUntilChanged()
+            .collect { target ->
+                selectedTab = target
+            }
+    }
+
     BackHandler(enabled = true) {
-        if (pagerState.currentPage != 0) {
+        if (selectedTab != 0) {
+            selectedTab = 0
             coroutineScope.launch {
-                pagerState.animateScrollToPage(0)
+                pagerState.scrollToPage(0)
             }
         } else {
             showExitDialog = true
@@ -156,11 +168,12 @@ fun MainSlidingDashboardScreen(
         Scaffold(
             containerColor = SoftBackground,
             floatingActionButton = {
-                if (pagerState.currentPage != 1) {
+                if (selectedTab != 1) {
                     ExtendedFloatingActionButton(
                         onClick = {
+                            selectedTab = 1
                             coroutineScope.launch {
-                                pagerState.animateScrollToPage(1)
+                                pagerState.scrollToPage(1)
                             }
                         },
                         containerColor = EmeraldPrimary,
@@ -197,56 +210,59 @@ fun MainSlidingDashboardScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceAround,
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val tabLabels = listOf("Home", "AI Pet Care", "Diet", "Care", "Profile")
+                        val tabDescriptions = listOf("Home", "AI Pet Care", "Diet", "Care", "Profile")
                         val tabIcons = listOf(
-                            Icons.Default.Home,
-                            Icons.Default.AutoAwesome,
-                            Icons.Default.Restaurant,
-                            Icons.Default.CalendarToday,
-                            Icons.Default.Person
+                            Icons.Rounded.Home,
+                            Icons.Rounded.AutoAwesome,
+                            Icons.Rounded.Restaurant,
+                            Icons.Rounded.CalendarMonth,
+                            Icons.Rounded.Person
                         )
+                        val selectedTeal = Color(0xFF168F80)
+                        val selectedMintBg = Color(0xFFE5F4F0)
+                        val unselectedGrey = Color(0xFF899792)
 
                         for (index in 0..4) {
-                            val isSelected = pagerState.currentPage == index
-                            val label = tabLabels[index]
+                            val isSelected = selectedTab == index
+                            val contentDesc = tabDescriptions[index]
                             val icon = tabIcons[index]
+                            val containerBg = if (isSelected) selectedMintBg else Color.Transparent
+                            val iconTint = if (isSelected) selectedTeal else unselectedGrey
 
-                            Surface(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(24.dp))
-                                    .clickable {
-                                        coroutineScope.launch {
-                                            pagerState.animateScrollToPage(index)
-                                        }
-                                    },
-                                color = if (isSelected) MintSoft else Color.Transparent,
-                                shape = RoundedCornerShape(24.dp)
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(24.dp))
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) {
+                                            if (selectedTab != index) {
+                                                selectedTab = index
+                                                coroutineScope.launch {
+                                                    pagerState.scrollToPage(index)
+                                                }
+                                            }
+                                        },
+                                    color = containerBg,
+                                    shape = RoundedCornerShape(24.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = icon,
-                                        contentDescription = label,
-                                        tint = if (isSelected) MintSage else TextMuted,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    AnimatedVisibility(
-                                        visible = isSelected,
-                                        enter = fadeIn(spring(stiffness = Spring.StiffnessMediumLow)),
-                                        exit = fadeOut(spring(stiffness = Spring.StiffnessMediumLow))
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        Text(
-                                            text = label,
-                                            color = EmeraldDark,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = contentDesc,
+                                            tint = iconTint,
+                                            modifier = Modifier.size(24.dp)
                                         )
                                     }
                                 }
@@ -258,6 +274,7 @@ fun MainSlidingDashboardScreen(
         ) { innerPadding ->
             HorizontalPager(
                 state = pagerState,
+                beyondBoundsPageCount = 4,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
@@ -265,20 +282,29 @@ fun MainSlidingDashboardScreen(
                 when (page) {
                     0 -> HomeTabScreen(
                         viewModel = viewModel,
-                        onNavigateHealth = { coroutineScope.launch { pagerState.animateScrollToPage(1) } },
-                        onNavigateDiet = { coroutineScope.launch { pagerState.animateScrollToPage(2) } },
-                        onNavigateGrooming = { coroutineScope.launch { pagerState.animateScrollToPage(3) } },
+                        onNavigateHealth = {
+                            selectedTab = 1
+                            coroutineScope.launch { pagerState.scrollToPage(1) }
+                        },
+                        onNavigateDiet = {
+                            selectedTab = 2
+                            coroutineScope.launch { pagerState.scrollToPage(2) }
+                        },
+                        onNavigateGrooming = {
+                            selectedTab = 3
+                            coroutineScope.launch { pagerState.scrollToPage(3) }
+                        },
                         onNavigateProfile = onNavigateProfile,
                         onNavigateSettings = onNavigateSettings,
                         onAddPet = onAddPet
                     )
                     1 -> {
-                        val aiChatViewModel: AIChatViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
                         AIChatScreen(
                             viewModel = aiChatViewModel,
                             onBack = {
+                                selectedTab = 0
                                 coroutineScope.launch {
-                                    pagerState.animateScrollToPage(0)
+                                    pagerState.scrollToPage(0)
                                 }
                             }
                         )
