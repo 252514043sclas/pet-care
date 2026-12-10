@@ -8,10 +8,12 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.util.Log
+import androidx.core.app.NotificationManagerCompat
 import com.kavya.petcare.data.models.GroomingReminderDto
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 
 object GroomingNotificationScheduler {
     private const val TAG = "GroomingNotifScheduler"
@@ -31,6 +33,50 @@ object GroomingNotificationScheduler {
 
     private const val PREF_SCHEDULED_ALARMS = "petcare_scheduled_grooming_alarms"
     private const val KEY_ALARM_IDS = "grooming_alarm_ids"
+    private const val PREF_TRIGGERED_SIGNATURES = "petcare_triggered_grooming_sigs"
+
+    private val appTimeZone: TimeZone
+        get() = TimeZone.getTimeZone("Asia/Kolkata")
+
+    fun kolkataTodayIso(): String {
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = appTimeZone
+        }
+        return sdf.format(Calendar.getInstance(appTimeZone).time)
+    }
+
+    fun kolkataTodayStartMillis(): Long {
+        return Calendar.getInstance(appTimeZone).apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+    }
+
+    fun buildTriggerSignature(reminderId: Int, dateStr: String, timeStr: String): String {
+        return "$reminderId|${dateStr.trim()}|${timeStr.trim().replace(Regex("\\s+"), "").uppercase(Locale.US)}"
+    }
+
+    fun wasTriggered(context: Context, reminderId: Int, dateStr: String, timeStr: String): Boolean {
+        val prefs = context.getSharedPreferences(PREF_TRIGGERED_SIGNATURES, Context.MODE_PRIVATE)
+        return prefs.getBoolean(buildTriggerSignature(reminderId, dateStr, timeStr), false)
+    }
+
+    fun markTriggered(context: Context, reminderId: Int, dateStr: String, timeStr: String) {
+        val prefs = context.getSharedPreferences(PREF_TRIGGERED_SIGNATURES, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(buildTriggerSignature(reminderId, dateStr, timeStr), true).apply()
+    }
+
+    fun clearTriggered(context: Context, reminderId: Int) {
+        val prefs = context.getSharedPreferences(PREF_TRIGGERED_SIGNATURES, Context.MODE_PRIVATE)
+        val keys = prefs.all.keys.filter { it.startsWith("$reminderId|") }
+        if (keys.isNotEmpty()) {
+            val ed = prefs.edit()
+            keys.forEach { ed.remove(it) }
+            ed.apply()
+        }
+    }
 
     private fun trackScheduledId(context: Context, reminderId: Int) {
         val prefs = context.getSharedPreferences(PREF_SCHEDULED_ALARMS, Context.MODE_PRIVATE)
@@ -75,7 +121,8 @@ object GroomingNotificationScheduler {
         val timePatterns = listOf("h:mm a", "hh:mm a", "HH:mm", "H:mm")
 
         val cleanDate = dateStr.trim()
-        val cleanTime = timeStr.trim()
+        val cleanTime = timeStr.trim().replace(Regex("\\s+"), " ").uppercase(Locale.US)
+        val tz = appTimeZone
 
         for (dPat in datePatterns) {
             for (tPat in timePatterns) {
@@ -83,6 +130,7 @@ object GroomingNotificationScheduler {
                 try {
                     val sdf = SimpleDateFormat(fullPattern, Locale.US).apply {
                         isLenient = false
+                        timeZone = tz
                     }
                     val date = sdf.parse("$cleanDate $cleanTime")
                     if (date != null) {
@@ -94,26 +142,45 @@ object GroomingNotificationScheduler {
             }
         }
 
-        // Fallback: Try regex matching time into today's or specified calendar
-        val timeRegex = Regex("(?i)(\\d{1,2}):(\\d{2})\\s*(AM|PM)?")
-        val match = timeRegex.find(cleanTime)
-        if (match != null) {
-            val calendar = Calendar.getInstance()
-            var hour = match.groupValues[1].toIntOrNull() ?: 9
-            val minute = match.groupValues[2].toIntOrNull() ?: 0
-            val amPm = match.groupValues[3].uppercase()
+        // Strict fallback: parse date first, then combine with parsed time (never silently default to today)
+        var parsedDateCal: Calendar? = null
+        for (dPat in datePatterns) {
+            try {
+                val sdf = SimpleDateFormat(dPat, Locale.US).apply {
+                    isLenient = false
+                    timeZone = tz
+                }
+                val d = sdf.parse(cleanDate)
+                if (d != null) {
+                    parsedDateCal = Calendar.getInstance(tz).apply { time = d }
+                    break
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (parsedDateCal == null) return null
 
+        val timeRegex = Regex("(?i)^(\\d{1,2}):(\\d{2})\\s*(AM|PM)?$")
+        val match = timeRegex.find(cleanTime) ?: return null
+        var hour = match.groupValues[1].toIntOrNull() ?: return null
+        val minute = match.groupValues[2].toIntOrNull() ?: return null
+        val amPm = match.groupValues[3].uppercase(Locale.US)
+
+        if (minute !in 0..59) return null
+        if (amPm.isNotEmpty()) {
+            if (hour !in 1..12) return null
             if (amPm == "PM" && hour < 12) hour += 12
             else if (amPm == "AM" && hour == 12) hour = 0
-
-            calendar.set(Calendar.HOUR_OF_DAY, hour)
-            calendar.set(Calendar.MINUTE, minute)
-            calendar.set(Calendar.SECOND, 0)
-            calendar.set(Calendar.MILLISECOND, 0)
-            return calendar.timeInMillis
+        } else if (hour !in 0..23) {
+            return null
         }
 
-        return null
+        return parsedDateCal.apply {
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
     }
 
     fun scheduleReminder(context: Context, reminder: GroomingReminderDto, targetUserId: Int? = null) {
@@ -149,6 +216,11 @@ object GroomingNotificationScheduler {
 
         if (targetMillis == null || targetMillis <= now) {
             Log.d(TAG, "Reminder date/time in the past or invalid (${reminder.reminderDate} ${reminder.reminderTime}), skipping exact alarm")
+            return
+        }
+
+        if (wasTriggered(context, reminder.id, reminder.reminderDate, reminder.reminderTime)) {
+            Log.d(TAG, "Reminder ${reminder.id} already triggered for ${reminder.reminderDate} ${reminder.reminderTime}, skipping duplicate schedule")
             return
         }
 
@@ -229,6 +301,10 @@ object GroomingNotificationScheduler {
             pendingIntent.cancel()
             Log.d(TAG, "Cancelled alarm for reminder ID: $reminderId")
         }
+        try {
+            NotificationManagerCompat.from(context).cancel(requestCode)
+        } catch (_: Exception) {
+        }
         untrackScheduledId(context, reminderId)
     }
 
@@ -253,6 +329,7 @@ object GroomingNotificationScheduler {
                 idStr.toIntOrNull()?.let { cancelReminder(context, it) }
             }
             prefs.edit().clear().apply()
+            context.getSharedPreferences(PREF_TRIGGERED_SIGNATURES, Context.MODE_PRIVATE).edit().clear().apply()
 
             val cached = com.kavya.petcare.data.local.GroomingCacheStore.getReminders(context)
             cached.forEach { reminder ->

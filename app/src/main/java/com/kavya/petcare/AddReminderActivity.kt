@@ -34,11 +34,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.kavya.petcare.notifications.GroomingNotificationScheduler
 import com.kavya.petcare.ui.*
 import com.kavya.petcare.ui.theme.PetCareTheme
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 
 class AddReminderActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -103,31 +105,50 @@ fun AddReminderScreen(
         }
     }
 
-    // Calendar for dialogs
-    val cal = Calendar.getInstance()
-
-    // Native DatePickerDialog
-    val datePickerDialog = remember {
-        DatePickerDialog(
-            context,
-            { _, year, month, dayOfMonth ->
-                val chosen = Calendar.getInstance().apply {
-                    set(year, month, dayOfMonth)
-                }
-                val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-                reminderDate = sdf.format(chosen.time)
-                validationError = null
-            },
-            cal.get(Calendar.YEAR),
-            cal.get(Calendar.MONTH),
-            cal.get(Calendar.DAY_OF_MONTH)
-        ).apply {
-            datePicker.minDate = System.currentTimeMillis() - 1000
+    LaunchedEffect(notificationsEnabled) {
+        if (notificationsEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
 
-    // Native TimePickerDialog
-    val timePickerDialog = remember {
+    val tz = remember { TimeZone.getTimeZone("Asia/Kolkata") }
+
+    fun openDatePicker() {
+        val baseCal = Calendar.getInstance(tz)
+        val parts = reminderDate.split("-").mapNotNull { it.toIntOrNull() }
+        val initY = parts.getOrNull(0) ?: baseCal.get(Calendar.YEAR)
+        val initM = parts.getOrNull(1)?.minus(1) ?: baseCal.get(Calendar.MONTH)
+        val initD = parts.getOrNull(2) ?: baseCal.get(Calendar.DAY_OF_MONTH)
+
+        DatePickerDialog(
+            context,
+            { _, year, month, dayOfMonth ->
+                val chosen = Calendar.getInstance(tz).apply {
+                    set(year, month, dayOfMonth)
+                }
+                val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                    timeZone = tz
+                }
+                val chosenIso = sdf.format(chosen.time)
+                if (chosenIso < GroomingNotificationScheduler.kolkataTodayIso()) {
+                    validationError = "Past dates are not allowed. Please select today's date or a future date."
+                } else {
+                    reminderDate = chosenIso
+                    validationError = null
+                }
+            },
+            initY,
+            initM,
+            initD
+        ).apply {
+            datePicker.minDate = GroomingNotificationScheduler.kolkataTodayStartMillis()
+        }.show()
+    }
+
+    fun openTimePicker() {
+        val baseCal = Calendar.getInstance(tz)
         TimePickerDialog(
             context,
             { _, hourOfDay, minute ->
@@ -137,13 +158,22 @@ fun AddReminderScreen(
                     hourOfDay > 12 -> hourOfDay - 12
                     else -> hourOfDay
                 }
-                reminderTime = String.format(Locale.US, "%d:%02d %s", hour12, minute, amPm)
+                val chosenTime = String.format(Locale.US, "%d:%02d %s", hour12, minute, amPm)
+                reminderTime = chosenTime
+                val todayIso = GroomingNotificationScheduler.kolkataTodayIso()
+                if (reminderDate == todayIso) {
+                    val ms = GroomingNotificationScheduler.parseDateTimeToMillis(reminderDate, chosenTime)
+                    if (ms == null || ms <= System.currentTimeMillis()) {
+                        validationError = "Selected time has already passed. Please choose a future time for today."
+                        return@TimePickerDialog
+                    }
+                }
                 validationError = null
             },
-            cal.get(Calendar.HOUR_OF_DAY),
-            cal.get(Calendar.MINUTE),
+            baseCal.get(Calendar.HOUR_OF_DAY),
+            baseCal.get(Calendar.MINUTE),
             false
-        )
+        ).show()
     }
 
     Scaffold(
@@ -383,7 +413,7 @@ fun AddReminderScreen(
                             color = SoftBackground,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { datePickerDialog.show() }
+                                .clickable { openDatePicker() }
                                 .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
                         ) {
                             Row(
@@ -434,7 +464,7 @@ fun AddReminderScreen(
                             color = SoftBackground,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { timePickerDialog.show() }
+                                .clickable { openTimePicker() }
                                 .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
                         ) {
                             Row(
@@ -562,6 +592,22 @@ fun AddReminderScreen(
                     }
                     if (selectedPetId <= 0) {
                         validationError = "Please select a pet profile for this reminder."
+                        return@PetGradientButton
+                    }
+
+                    val todayIso = GroomingNotificationScheduler.kolkataTodayIso()
+                    if (reminderDate.trim() < todayIso) {
+                        validationError = "Past dates are not allowed. Please select today's date or a future date."
+                        return@PetGradientButton
+                    }
+
+                    val scheduledMs = GroomingNotificationScheduler.parseDateTimeToMillis(reminderDate.trim(), reminderTime.trim())
+                    if (scheduledMs == null) {
+                        validationError = "Please select a valid reminder date and time."
+                        return@PetGradientButton
+                    }
+                    if (scheduledMs <= System.currentTimeMillis()) {
+                        validationError = "Selected time has already passed. Please choose a future time for today."
                         return@PetGradientButton
                     }
 

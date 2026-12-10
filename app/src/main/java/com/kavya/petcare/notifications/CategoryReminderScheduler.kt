@@ -424,6 +424,8 @@ object CategoryReminderScheduler {
 
         val now = System.currentTimeMillis()
         items.forEach { item ->
+            // Grooming reminders are scheduled exclusively by GroomingNotificationScheduler to prevent duplicate alerts
+            if (item.source.equals("grooming", ignoreCase = true)) return@forEach
             if (!item.status.equals("Scheduled", ignoreCase = true) || !item.notificationEnabled) return@forEach
             if ((item.userId <= 0 || item.userId == userId) && session.isPetOwnedByCurrentUser(item.petId)) {
                 val apptMillis = GroomingNotificationScheduler.parseDateTimeToMillis(item.appointmentDate, item.appointmentTime)

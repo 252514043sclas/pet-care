@@ -209,6 +209,9 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     private val _vaccinationOverview = MutableStateFlow<VaccinationOverviewDto?>(null)
     val vaccinationOverview: StateFlow<VaccinationOverviewDto?> = _vaccinationOverview.asStateFlow()
 
+    private val _vaccinationCatalogue = MutableStateFlow<VaccinationCatalogueResponseDto?>(null)
+    val vaccinationCatalogue: StateFlow<VaccinationCatalogueResponseDto?> = _vaccinationCatalogue.asStateFlow()
+
     private val _isLoadingVaccines = MutableStateFlow<Boolean>(false)
     val isLoadingVaccines: StateFlow<Boolean> = _isLoadingVaccines.asStateFlow()
 
@@ -581,7 +584,6 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         weight: String,
         type: String,
         gender: String,
-        microchipId: String,
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -601,8 +603,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                 breed = breed.trim(),
                 ageYears = formattedAge,
                 weightKg = weightKg,
-                gender = gender.trim().ifBlank { "Female" },
-                microchipId = microchipId.trim().ifBlank { null }
+                gender = gender.trim().ifBlank { "Female" }
             )
             val result = repository.updatePetDetails(petId, request)
             _isLoading.value = false
@@ -699,6 +700,8 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             _mealHistory.value = emptyList()
             _meals.value = emptyList()
             _foodAnalysis.value = null
+            _vaccinationOverview.value = null
+            _vaccinationCatalogue.value = null
             _allVaccinationReminders.value = emptyList()
             _allMedicationReminders.value = emptyList()
             _allAppointments.value = emptyList()
@@ -1094,10 +1097,10 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _groomingReminders.value = _groomingReminders.value.map { if (it.id == id) updated else it }
                 GroomingCacheStore.upsertReminder(getApplication(), updated)
+                GroomingNotificationScheduler.cancelReminder(getApplication(), id)
+                GroomingNotificationScheduler.clearTriggered(getApplication(), id)
                 if (updated.notificationEnabled && !updated.isCompleted && session.isAppointmentNotifEnabled()) {
                     GroomingNotificationScheduler.scheduleReminder(getApplication(), updated, reqUserId)
-                } else {
-                    GroomingNotificationScheduler.cancelReminder(getApplication(), id)
                 }
                 syncCategoryIfEnabled(
                     com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_APPOINTMENTS,
@@ -1140,6 +1143,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                 _groomingReminders.value = _groomingReminders.value.map { if (it.id == id) updated else it }
                 GroomingCacheStore.upsertReminder(getApplication(), updated)
                 if (updated.notificationEnabled && !updated.isCompleted && session.isAppointmentNotifEnabled()) {
+                    GroomingNotificationScheduler.clearTriggered(getApplication(), id)
                     GroomingNotificationScheduler.scheduleReminder(getApplication(), updated, reqUserId)
                 } else {
                     GroomingNotificationScheduler.cancelReminder(getApplication(), id)
@@ -1628,15 +1632,28 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     // ----------------------------------------------------
     // Persistent Weight Tracker Operations (CRUD + Target)
     // ----------------------------------------------------
+    // ----------------------------------------------------
+    // Weight Tracker (Asia/Kolkata recorded_date DESC ordering)
+    // ----------------------------------------------------
+    private fun normalizeWeightOverview(overview: com.kavya.petcare.data.models.WeightOverviewDto): com.kavya.petcare.data.models.WeightOverviewDto {
+        val sortedHistory = sortWeightEntriesDescending(overview.history)
+        val latestWeight = sortedHistory.firstOrNull()?.weightKg ?: overview.currentWeight
+        return overview.copy(
+            currentWeight = latestWeight,
+            history = sortedHistory
+        )
+    }
+
     fun loadWeightHistory(petId: Int? = null) {
         val targetPetId = petId ?: _activePet.value.id.toIntOrNull() ?: session.getActivePetId()
         if (targetPetId <= 0) return
 
         val cached = WeightMealCacheStore.getWeightOverview(getApplication(), targetPetId)
         if (cached != null) {
-            _weightOverview.value = cached
-            _weightEntries.value = cached.history
-            _weightHistory.value = cached.history.map { WeightEntry(it.recordedDate, it.weightKg.toFloat()) }
+            val normalized = normalizeWeightOverview(cached)
+            _weightOverview.value = normalized
+            _weightEntries.value = normalized.history
+            _weightHistory.value = normalized.history.map { WeightEntry(it.recordedDate, it.weightKg.toFloat()) }
         } else {
             _weightOverview.value = WeightOverviewDto(currentWeight = null, targetWeight = null, status = "No Records", history = emptyList())
             _weightEntries.value = emptyList()
@@ -1644,7 +1661,8 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
-            repository.getPetWeights(targetPetId).onSuccess { overview ->
+            repository.getPetWeights(targetPetId).onSuccess { rawOverview ->
+                val overview = normalizeWeightOverview(rawOverview)
                 _weightOverview.value = overview
                 _weightEntries.value = overview.history
                 _weightHistory.value = overview.history.map { WeightEntry(it.recordedDate, it.weightKg.toFloat()) }
@@ -1666,7 +1684,8 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = repository.addWeight(targetPetId, weightKg.toDouble(), date, notes)
             result.onSuccess {
-                repository.getPetWeights(targetPetId).onSuccess { overview ->
+                repository.getPetWeights(targetPetId).onSuccess { rawOverview ->
+                    val overview = normalizeWeightOverview(rawOverview)
                     _weightOverview.value = overview
                     _weightEntries.value = overview.history
                     _weightHistory.value = overview.history.map { WeightEntry(it.recordedDate, it.weightKg.toFloat()) }
@@ -1675,6 +1694,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                         _activePet.value = _activePet.value.copy(weight = "$latest kg")
                     }
                 }
+                refreshDashboard()
                 onResult(true, "Weight recorded successfully")
             }.onFailure { err ->
                 onResult(false, err.message ?: "Failed to save weight record")
@@ -1693,7 +1713,8 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = repository.updateWeight(targetPetId, weightId, weightKg.toDouble(), date, notes)
             result.onSuccess {
-                repository.getPetWeights(targetPetId).onSuccess { overview ->
+                repository.getPetWeights(targetPetId).onSuccess { rawOverview ->
+                    val overview = normalizeWeightOverview(rawOverview)
                     _weightOverview.value = overview
                     _weightEntries.value = overview.history
                     _weightHistory.value = overview.history.map { WeightEntry(it.recordedDate, it.weightKg.toFloat()) }
@@ -1702,6 +1723,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                         _activePet.value = _activePet.value.copy(weight = "$latest kg")
                     }
                 }
+                refreshDashboard()
                 onResult(true, "Weight record updated")
             }.onFailure { err ->
                 onResult(false, err.message ?: "Failed to update weight record")
@@ -1714,7 +1736,8 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = repository.deleteWeight(targetPetId, weightId)
             result.onSuccess {
-                repository.getPetWeights(targetPetId).onSuccess { overview ->
+                repository.getPetWeights(targetPetId).onSuccess { rawOverview ->
+                    val overview = normalizeWeightOverview(rawOverview)
                     _weightOverview.value = overview
                     _weightEntries.value = overview.history
                     _weightHistory.value = overview.history.map { WeightEntry(it.recordedDate, it.weightKg.toFloat()) }
@@ -1724,6 +1747,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                         _activePet.value = _activePet.value.copy(weight = "$latest kg")
                     }
                 }
+                refreshDashboard()
                 onResult(true, "Weight record deleted")
             }.onFailure { err ->
                 onResult(false, err.message ?: "Failed to delete weight record")
@@ -1736,11 +1760,13 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = repository.updateTargetWeight(targetPetId, targetKg)
             result.onSuccess {
-                repository.getPetWeights(targetPetId).onSuccess { overview ->
+                repository.getPetWeights(targetPetId).onSuccess { rawOverview ->
+                    val overview = normalizeWeightOverview(rawOverview)
                     _weightOverview.value = overview
                     _weightEntries.value = overview.history
                     WeightMealCacheStore.saveWeightOverview(getApplication(), targetPetId, overview)
                 }
+                refreshDashboard()
                 onResult(true, if (targetKg != null) "Target weight updated" else "Target weight cleared")
             }.onFailure { err ->
                 onResult(false, err.message ?: "Failed to update target weight")
@@ -1905,6 +1931,14 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
     // ----------------------------------------------------
     // Dynamic Pet Vaccination Operations
     // ----------------------------------------------------
+    fun loadVaccinationCatalogue(species: String? = null, petId: Int? = null) {
+        viewModelScope.launch {
+            repository.getVaccinationCatalogue(species = species, petId = petId).onSuccess { cat ->
+                _vaccinationCatalogue.value = cat
+            }
+        }
+    }
+
     fun loadVaccinations(petId: Int? = null, onDone: (() -> Unit)? = null) {
         viewModelScope.launch {
             _isLoadingVaccines.value = true
@@ -1937,6 +1971,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                     session.isVaccinationNotifEnabled()
                 )
                 loadVaccinations(petId)
+                loadAllVaccinationReminders()
                 loadHealthScore(petId)
                 refreshDashboard()
                 _isLoadingVaccines.value = false
@@ -1957,6 +1992,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                     session.isVaccinationNotifEnabled()
                 )
                 loadVaccinations(petId)
+                loadAllVaccinationReminders()
                 loadHealthScore(petId)
                 refreshDashboard()
                 _isLoadingVaccines.value = false
@@ -1964,6 +2000,32 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 _isLoadingVaccines.value = false
                 onDone(false, err.message ?: "Failed to update vaccination record")
+            }
+        }
+    }
+
+    fun completeVaccination(
+        petId: Int,
+        vaccineId: Int,
+        request: CompleteVaccinationRequest,
+        onDone: (Boolean, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            _isLoadingVaccines.value = true
+            repository.completePetVaccination(petId, vaccineId, request).onSuccess {
+                syncCategoryIfEnabled(
+                    com.kavya.petcare.notifications.CategoryReminderScheduler.CAT_VACCINATION,
+                    session.isVaccinationNotifEnabled()
+                )
+                loadVaccinations(petId)
+                loadAllVaccinationReminders()
+                loadHealthScore(petId)
+                refreshDashboard()
+                _isLoadingVaccines.value = false
+                onDone(true, null)
+            }.onFailure { err ->
+                _isLoadingVaccines.value = false
+                onDone(false, err.message ?: "Failed to update vaccination completion")
             }
         }
     }
@@ -1977,6 +2039,7 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
                     session.isVaccinationNotifEnabled()
                 )
                 loadVaccinations(petId)
+                loadAllVaccinationReminders()
                 loadHealthScore(petId)
                 refreshDashboard()
                 _isLoadingVaccines.value = false
@@ -2075,13 +2138,17 @@ class PetViewModel(application: Application) : AndroidViewModel(application) {
             request = CreateVaccinationRequest(
                 petId = item.petId,
                 vaccineName = item.vaccineName,
-                vaccinationDate = item.vaccinationDate,
-                nextDueDate = item.nextDueDate,
+                vaccinationStatus = item.vaccinationStatus,
+                scheduledDate = item.scheduledDate,
+                completedDate = item.completedDate,
+                vaccinationDate = item.vaccinationDate.ifBlank { null },
+                nextDueDate = item.nextDueDate.ifBlank { null },
                 reminderDate = item.reminderDate,
                 reminderTime = item.reminderTime,
                 batchNumber = item.batchNumber,
                 clinicName = item.clinicName,
                 notes = item.notes,
+                veterinarianNotes = item.veterinarianNotes,
                 notificationEnabled = enabled
             ),
             onDone = onDone

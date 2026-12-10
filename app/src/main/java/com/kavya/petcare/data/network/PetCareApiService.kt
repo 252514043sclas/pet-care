@@ -285,6 +285,12 @@ interface PetCareApiService {
     // ----------------------------------------------------
     // Dynamic Pet Vaccinations
     // ----------------------------------------------------
+    @GET("vaccinations/catalogue")
+    suspend fun getVaccinationCatalogue(
+        @Query("species") species: String? = null,
+        @Query("pet_id") petId: Int? = null
+    ): Response<ApiResponse<VaccinationCatalogueResponseDto>>
+
     @GET("pets/{id}/vaccinations")
     suspend fun getPetVaccinations(
         @Path("id") petId: Int
@@ -301,6 +307,13 @@ interface PetCareApiService {
         @Path("id") petId: Int,
         @Path("vaccineId") vaccineId: Int,
         @Body request: CreateVaccinationRequest
+    ): Response<ApiResponse<Map<String, Any>>>
+
+    @POST("pets/{id}/vaccinations/{vaccineId}/complete")
+    suspend fun completePetVaccination(
+        @Path("id") petId: Int,
+        @Path("vaccineId") vaccineId: Int,
+        @Body request: CompleteVaccinationRequest
     ): Response<ApiResponse<Map<String, Any>>>
 
     @DELETE("pets/{id}/vaccinations/{vaccineId}")

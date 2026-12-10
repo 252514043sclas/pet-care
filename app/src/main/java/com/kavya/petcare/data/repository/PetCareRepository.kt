@@ -1252,6 +1252,19 @@ class PetCareRepository(private val context: Context) {
     // ----------------------------------------------------
     // Dynamic Pet Vaccinations
     // ----------------------------------------------------
+    suspend fun getVaccinationCatalogue(species: String? = null, petId: Int? = null): Result<VaccinationCatalogueResponseDto> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.getVaccinationCatalogue(species = species, petId = petId)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(response.body()!!.data ?: VaccinationCatalogueResponseDto())
+            } else {
+                Result.failure(Exception(parseErrorMessage(response, "Failed to load vaccine catalogue")))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
     suspend fun getPetVaccinations(petId: Int): Result<VaccinationOverviewDto> = withContext(Dispatchers.IO) {
         try {
             val response = api.getPetVaccinations(petId)
@@ -1287,6 +1300,20 @@ class PetCareRepository(private val context: Context) {
                 Result.success(Unit)
             } else {
                 val errorMsg = parseErrorMessage(response, response.body()?.message ?: "Failed to update vaccination")
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(formatNetworkError(e)))
+        }
+    }
+
+    suspend fun completePetVaccination(petId: Int, vaccineId: Int, request: CompleteVaccinationRequest): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val response = api.completePetVaccination(petId, vaccineId, request)
+            if (response.isSuccessful && response.body()?.success == true) {
+                Result.success(Unit)
+            } else {
+                val errorMsg = parseErrorMessage(response, response.body()?.message ?: "Failed to update vaccination completion")
                 Result.failure(Exception(errorMsg))
             }
         } catch (e: Exception) {

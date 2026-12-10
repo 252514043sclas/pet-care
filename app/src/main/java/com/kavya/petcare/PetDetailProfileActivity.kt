@@ -99,7 +99,6 @@ fun PetDetailProfileScreen(
     var editAge by remember(activePet) { mutableStateOf(activePet.age) }
     var editWeight by remember(activePet) { mutableStateOf(activePet.weight.replace(" kg", "")) }
     var editGender by remember(activePet) { mutableStateOf(activePet.gender) }
-    var editMicrochip by remember(activePet) { mutableStateOf(activePet.microchipId) }
     var editError by remember { mutableStateOf<String?>(null) }
 
     fun openEditDialog() {
@@ -109,7 +108,6 @@ fun PetDetailProfileScreen(
         editAge = activePet.age
         editWeight = activePet.weight.replace(" kg", "")
         editGender = activePet.gender
-        editMicrochip = activePet.microchipId
         editError = null
         isSavingPet = false
         showEditDialog = true
@@ -241,28 +239,14 @@ fun PetDetailProfileScreen(
                         )
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = editGender,
-                            onValueChange = { editGender = it; editError = null },
-                            label = { Text("Gender") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.weight(1f)
-                        )
-
-                        OutlinedTextField(
-                            value = editMicrochip,
-                            onValueChange = { editMicrochip = it; editError = null },
-                            label = { Text("Microchip ID") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
+                    OutlinedTextField(
+                        value = editGender,
+                        onValueChange = { editGender = it; editError = null },
+                        label = { Text("Gender") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             },
             confirmButton = {
@@ -297,7 +281,6 @@ fun PetDetailProfileScreen(
                             weight = editWeight,
                             type = trimmedType,
                             gender = editGender,
-                            microchipId = editMicrochip,
                             onSuccess = {
                                 isSavingPet = false
                                 showEditDialog = false
@@ -745,8 +728,6 @@ fun PetDetailProfileScreen(
                             ProfileInfoRow(icon = Icons.Default.Scale, label = "Weight", value = activePet.weight)
                             HorizontalDivider(color = BorderSubtle)
                             ProfileInfoRow(icon = Icons.Default.Female, label = "Gender", value = activePet.gender)
-                            HorizontalDivider(color = BorderSubtle)
-                            ProfileInfoRow(icon = Icons.Default.QrCode, label = "Microchip ID", value = if (activePet.microchipId.isNotBlank()) activePet.microchipId else "None")
                         }
                     }
                 }

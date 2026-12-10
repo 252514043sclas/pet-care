@@ -7,8 +7,10 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -27,7 +29,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +54,14 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.hypot
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.roundToLong
 
 class WeightTrackerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -71,6 +89,7 @@ fun WeightTrackerScreen(
     val weightEntries by viewModel.weightEntries.collectAsState()
 
     var weightInput by remember { mutableStateOf("") }
+    var selectedDate by remember { mutableStateOf(kolkataTodayDisplay()) }
     var weightError by remember { mutableStateOf<String?>(null) }
     var isSubmitting by remember { mutableStateOf(false) }
 
@@ -82,7 +101,8 @@ fun WeightTrackerScreen(
         viewModel.loadWeightHistory()
     }
 
-    val latestRecordedWeight: Double? = weightEntries.firstOrNull()?.weightKg ?: weightOverview?.currentWeight
+    val sortedEntries = remember(weightEntries) { sortWeightEntriesDescending(weightEntries) }
+    val latestRecordedWeight: Double? = sortedEntries.firstOrNull()?.weightKg ?: weightOverview?.currentWeight
     val targetWeight: Double? = weightOverview?.targetWeight
     val statusText: String = remember(latestRecordedWeight, targetWeight) {
         when {
@@ -224,15 +244,29 @@ fun WeightTrackerScreen(
                         }
                     }
 
-                    if (latestRecordedWeight != null && weightEntries.isNotEmpty()) {
+                    if (latestRecordedWeight != null && sortedEntries.isNotEmpty()) {
+                        val diffText = if (targetWeight != null && targetWeight > 0.0) {
+                            val diff = latestRecordedWeight - targetWeight
+                            val sign = if (diff > 0) "+" else if (diff < 0) "-" else ""
+                            " • Diff: $sign${formatWeightValue(abs(diff))} kg"
+                        } else {
+                            ""
+                        }
                         Text(
-                            text = "Latest recorded on ${weightEntries.first().recordedDate}",
+                            text = "Latest recorded on ${sortedEntries.first().recordedDate}$diffText",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextMuted
                         )
                     }
                 }
             }
+
+            WeightTrendChartCard(
+                petName = activePet.name,
+                entriesAsc = sortedEntries.reversed(),
+                currentWeight = latestRecordedWeight,
+                targetWeight = targetWeight?.takeIf { it > 0.0 }
+            )
 
             PetSectionHeader(title = "Log New Weight")
 
@@ -289,6 +323,43 @@ fun WeightTrackerScreen(
                         )
                     )
 
+                    OutlinedButton(
+                        onClick = {
+                            showWeightDatePicker(context, selectedDate) { picked, err ->
+                                if (err != null) {
+                                    weightError = err
+                                } else if (picked != null) {
+                                    selectedDate = picked
+                                    weightError = null
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, BorderSubtle)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Date: $selectedDate",
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp
+                            )
+                            Icon(
+                                imageVector = Icons.Default.CalendarToday,
+                                contentDescription = "Select Weight Date",
+                                tint = EmeraldPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
                     PetGradientButton(
                         text = "Record Weight",
                         enabled = weightInput.isNotBlank() && !isSubmitting,
@@ -305,18 +376,21 @@ fun WeightTrackerScreen(
                                 parsed > 500f -> {
                                     weightError = "Please enter a realistic weight (under 500 kg)."
                                 }
+                                isFutureWeightDate(selectedDate) -> {
+                                    weightError = "Future dates are not allowed. Please select today's date or a previous date."
+                                }
                                 else -> {
                                     weightError = null
                                     isSubmitting = true
-                                    val todayDate = SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date())
                                     viewModel.addWeightEntry(
-                                        date = todayDate,
+                                        date = selectedDate,
                                         weightKg = parsed
                                     ) { success, message ->
                                         isSubmitting = false
                                         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                         if (success) {
                                             weightInput = ""
+                                            selectedDate = kolkataTodayDisplay()
                                         }
                                     }
                                 }
@@ -328,7 +402,7 @@ fun WeightTrackerScreen(
 
             PetSectionHeader(title = "Recent History")
 
-            if (weightEntries.isEmpty()) {
+            if (sortedEntries.isEmpty()) {
                 PetModernCard(
                     modifier = Modifier.fillMaxWidth(),
                     containerColor = WarmPearl
@@ -364,7 +438,7 @@ fun WeightTrackerScreen(
                     }
                 }
             } else {
-                weightEntries.forEach { entry ->
+                sortedEntries.forEach { entry ->
                     WeightHistoryCard(
                         entry = entry,
                         onEdit = { editingEntry = entry },
@@ -629,8 +703,13 @@ private fun EditWeightDialog(
 
                     OutlinedButton(
                         onClick = {
-                            showWeightDatePicker(context) { picked ->
-                                dateText = picked
+                            showWeightDatePicker(context, dateText) { picked, err ->
+                                if (err != null) {
+                                    errorMsg = err
+                                } else if (picked != null) {
+                                    dateText = picked
+                                    errorMsg = null
+                                }
                             }
                         },
                         modifier = Modifier
@@ -676,10 +755,13 @@ private fun EditWeightDialog(
                         Button(
                             onClick = {
                                 val parsed = weightText.trim().toFloatOrNull()
+                                val finalDate = dateText.ifBlank { entry.recordedDate }
                                 if (parsed == null || parsed <= 0f || parsed > 500f) {
                                     errorMsg = "Enter a valid positive weight (0.01 - 500 kg)."
+                                } else if (isFutureWeightDate(finalDate)) {
+                                    errorMsg = "Future dates are not allowed. Please select today's date or a previous date."
                                 } else {
-                                    onSave(parsed, dateText.ifBlank { entry.recordedDate })
+                                    onSave(parsed, finalDate)
                                 }
                             },
                             modifier = Modifier
@@ -814,6 +896,371 @@ private fun filterDecimalInput(raw: String): String {
     return sb.toString()
 }
 
+private data class AndroidWeightChartScale(
+    val minWeight: Double,
+    val maxWeight: Double,
+    val step: Double,
+    val ticks: List<Double>
+)
+
+private val NICE_WEIGHT_MANTISSAS = listOf(1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 7.5, 10.0)
+
+private fun roundKgVal(v: Double): Double = (v * 1000.0).roundToLong() / 1000.0
+
+private fun computeAndroidWeightChartScale(
+    weights: List<Double>,
+    targetWeight: Double?,
+    intervals: Int = 4
+): AndroidWeightChartScale {
+    val valid = weights.filter { it.isFinite() && it > 0.0 }
+    val allValues = if (targetWeight != null && targetWeight.isFinite() && targetWeight > 0.0) {
+        valid + targetWeight
+    } else {
+        valid
+    }
+    if (allValues.isEmpty()) {
+        return AndroidWeightChartScale(0.0, 4.0, 1.0, listOf(0.0, 1.0, 2.0, 3.0, 4.0))
+    }
+
+    val rawMin = allValues.minOrNull() ?: 0.0
+    val rawMax = allValues.maxOrNull() ?: rawMin
+
+    if (rawMax == rawMin) {
+        val pad = max(0.4, roundKgVal(rawMin * 0.15))
+        val rawSpan = pad * 2.0
+        val minExp = floor(log10(rawSpan / intervals))
+        val base = 10.0.pow(minExp)
+        var step = rawSpan / intervals
+        for (m in NICE_WEIGHT_MANTISSAS) {
+            val candidate = roundKgVal(m * base)
+            if (candidate >= (rawSpan / intervals) - 1e-9) {
+                step = candidate
+                break
+            }
+        }
+        val halfSpan = (step * intervals) / 2.0
+        var minW = max(0.0, roundKgVal(floor((rawMin - halfSpan) / step) * step))
+        if (minW > rawMin) minW = max(0.0, roundKgVal(rawMin - step))
+        var maxW = roundKgVal(minW + step * intervals)
+        while (maxW <= rawMax) {
+            minW = max(0.0, roundKgVal(minW - step * 0.5))
+            maxW = roundKgVal(minW + step * intervals)
+        }
+        val ticks = (0..intervals).map { i -> roundKgVal(minW + i * step) }
+        return AndroidWeightChartScale(minW, maxW, step, ticks)
+    }
+
+    val rawRange = rawMax - rawMin
+    val paddedMin = max(0.0, rawMin - rawRange * 0.1)
+    val paddedMax = rawMax + rawRange * 0.1
+    val roughStep = (paddedMax - paddedMin) / intervals
+
+    var chosenMin = 0.0
+    var chosenStep = 1.0
+    val startExp = floor(log10(max(0.01, roughStep))).toInt() - 1
+    var found = false
+
+    for (exp in startExp..(startExp + 4)) {
+        val scale = 10.0.pow(exp)
+        for (m in NICE_WEIGHT_MANTISSAS) {
+            val step = roundKgVal(m * scale)
+            if (step < roughStep - 1e-9) continue
+            val snap = when {
+                step >= 1.0 -> 0.5
+                step >= 0.2 -> 0.1
+                else -> step
+            }
+            var candidateMin = max(0.0, roundKgVal(floor(paddedMin / snap) * snap))
+            if (candidateMin > rawMin - 1e-9) {
+                candidateMin = max(0.0, roundKgVal(floor(rawMin / snap) * snap - snap))
+            }
+            val candidateMax = roundKgVal(candidateMin + step * intervals)
+            if (candidateMin <= rawMin + 1e-9 && candidateMax >= rawMax + rawRange * 0.04) {
+                chosenMin = candidateMin
+                chosenStep = step
+                found = true
+                break
+            }
+        }
+        if (found) break
+    }
+
+    val maxW = roundKgVal(chosenMin + chosenStep * intervals)
+    val ticks = (0..intervals).map { i -> roundKgVal(chosenMin + i * chosenStep) }
+    return AndroidWeightChartScale(chosenMin, maxW, chosenStep, ticks)
+}
+
+private fun formatShortAndroidChartDate(dateStr: String, createdAt: String?): String {
+    val cal = parseWeightDateCal(dateStr, createdAt) ?: return dateStr
+    return SimpleDateFormat("MMM d", Locale.US).apply { timeZone = weightKolkataTz }.format(cal.time)
+}
+
+@Composable
+private fun WeightTrendChartCard(
+    petName: String,
+    entriesAsc: List<WeightEntryDto>,
+    currentWeight: Double?,
+    targetWeight: Double?
+) {
+    var selectedIdx by remember(entriesAsc) { mutableStateOf<Int?>(null) }
+    val scale = remember(entriesAsc, targetWeight) {
+        computeAndroidWeightChartScale(entriesAsc.map { it.weightKg }, targetWeight, 4)
+    }
+
+    PetModernCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = WarmPearl
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Weight Trend ($petName)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                    val summaryLine = buildString {
+                        append("Current: ")
+                        append(if (currentWeight != null) "${formatWeightValue(currentWeight)} kg" else "--")
+                        if (targetWeight != null) {
+                            append(" • Goal: ${formatWeightValue(targetWeight)} kg")
+                        }
+                    }
+                    Text(
+                        text = summaryLine,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.TrendingUp,
+                    contentDescription = null,
+                    tint = MintSage,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            if (entriesAsc.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SoftBackground)
+                        .padding(vertical = 22.dp, horizontal = 14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No weight records yet. Record a weight to plot the chart.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                selectedIdx?.let { idx ->
+                    entriesAsc.getOrNull(idx)?.let { sel ->
+                        Surface(
+                            color = EmeraldPrimary,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "${sel.recordedDate}: ${formatWeightValue(sel.weightKg)} kg",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 6.dp, horizontal = 10.dp)
+                            )
+                        }
+                    }
+                }
+
+                var chartOffsets by remember { mutableStateOf<List<Offset>>(emptyList()) }
+
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(210.dp)
+                        .pointerInput(entriesAsc) {
+                            detectTapGestures { tap ->
+                                var bestIdx: Int? = null
+                                var bestDist = 48f
+                                chartOffsets.forEachIndexed { idx, pt ->
+                                    val d = hypot(tap.x - pt.x, tap.y - pt.y)
+                                    if (d < bestDist) {
+                                        bestDist = d
+                                        bestIdx = idx
+                                    }
+                                }
+                                selectedIdx = if (selectedIdx == bestIdx) null else bestIdx
+                            }
+                        }
+                ) {
+                    val leftPad = 128f
+                    val rightPad = 24f
+                    val topPad = 28f
+                    val bottomPad = 48f
+                    val chartLeft = leftPad
+                    val chartRight = (size.width - rightPad).coerceAtLeast(chartLeft + 40f)
+                    val chartTop = topPad
+                    val chartBottom = (size.height - bottomPad).coerceAtLeast(chartTop + 40f)
+                    val chartWidth = chartRight - chartLeft
+                    val chartHeight = chartBottom - chartTop
+                    val span = max(0.0001, scale.maxWeight - scale.minWeight)
+
+                    fun toY(w: Double): Float {
+                        val ratio = ((w - scale.minWeight) / span).toFloat()
+                        return chartBottom - ratio * chartHeight
+                    }
+
+                    fun toX(i: Int): Float {
+                        return if (entriesAsc.size <= 1) {
+                            chartLeft + chartWidth / 2f
+                        } else {
+                            chartLeft + (i.toFloat() / (entriesAsc.size - 1).toFloat()) * chartWidth
+                        }
+                    }
+
+                    val axisPaint = android.graphics.Paint().apply {
+                        color = android.graphics.Color.parseColor("#64748B")
+                        textSize = 27f
+                        textAlign = android.graphics.Paint.Align.RIGHT
+                        isAntiAlias = true
+                    }
+                    val xPaint = android.graphics.Paint().apply {
+                        color = android.graphics.Color.parseColor("#64748B")
+                        textSize = 26f
+                        textAlign = android.graphics.Paint.Align.CENTER
+                        isAntiAlias = true
+                    }
+                    val goalTextPaint = android.graphics.Paint().apply {
+                        color = android.graphics.Color.parseColor("#2563EB")
+                        textSize = 27f
+                        textAlign = android.graphics.Paint.Align.RIGHT
+                        typeface = android.graphics.Typeface.DEFAULT_BOLD
+                        isAntiAlias = true
+                    }
+
+                    // Y-axis gridlines & labels
+                    scale.ticks.forEachIndexed { idx, tick ->
+                        val y = toY(tick)
+                        drawLine(
+                            color = Color(0xFFE2ECE8),
+                            start = Offset(chartLeft, y),
+                            end = Offset(chartRight, y),
+                            strokeWidth = 2f,
+                            pathEffect = if (idx == 0) null else PathEffect.dashPathEffect(floatArrayOf(8f, 8f))
+                        )
+                        drawContext.canvas.nativeCanvas.drawText(
+                            "${formatWeightValue(tick)} kg",
+                            chartLeft - 14f,
+                            y + 9f,
+                            axisPaint
+                        )
+                    }
+
+                    // Axes
+                    drawLine(Color(0xFFCBD8D2), Offset(chartLeft, chartTop), Offset(chartLeft, chartBottom), strokeWidth = 2.5f)
+                    drawLine(Color(0xFFCBD8D2), Offset(chartLeft, chartBottom), Offset(chartRight, chartBottom), strokeWidth = 2.5f)
+
+                    // Target Weight dashed blue line
+                    if (targetWeight != null) {
+                        val goalY = toY(targetWeight)
+                        drawLine(
+                            color = Color(0xFF2563EB),
+                            start = Offset(chartLeft, goalY),
+                            end = Offset(chartRight, goalY),
+                            strokeWidth = 4f,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(16f, 10f))
+                        )
+                        val labelY = max(chartTop + 22f, goalY - 12f)
+                        drawContext.canvas.nativeCanvas.drawText(
+                            "Goal: ${formatWeightValue(targetWeight)} kg",
+                            chartRight,
+                            labelY,
+                            goalTextPaint
+                        )
+                    }
+
+                    // Actual Weight polyline + points
+                    val pts = entriesAsc.mapIndexed { i, entry -> Offset(toX(i), toY(entry.weightKg)) }
+                    chartOffsets = pts
+
+                    if (pts.size >= 2) {
+                        val linePath = Path().apply {
+                            moveTo(pts[0].x, pts[0].y)
+                            for (i in 1 until pts.size) {
+                                lineTo(pts[i].x, pts[i].y)
+                            }
+                        }
+                        drawPath(
+                            path = linePath,
+                            color = Color(0xFF168F80),
+                            style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        )
+                    }
+
+                    val labelStep = if (entriesAsc.size <= 5) 1 else ((entriesAsc.size - 1) / 4).coerceAtLeast(1)
+                    pts.forEachIndexed { i, pt ->
+                        val isSel = selectedIdx == i
+                        drawCircle(color = Color.White, radius = if (isSel) 15f else 11f, center = pt)
+                        drawCircle(color = Color(0xFF168F80), radius = if (isSel) 11f else 8f, center = pt)
+
+                        if (i == 0 || i == entriesAsc.lastIndex || i % labelStep == 0) {
+                            val shortDate = formatShortAndroidChartDate(entriesAsc[i].recordedDate, entriesAsc[i].createdAt)
+                            drawContext.canvas.nativeCanvas.drawText(
+                                shortDate,
+                                pt.x,
+                                chartBottom + 36f,
+                                xPaint
+                            )
+                        }
+                    }
+                }
+
+                // Legend row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .width(18.dp)
+                                .height(3.dp)
+                                .background(Color(0xFF168F80), RoundedCornerShape(2.dp))
+                        )
+                        Text("Actual Weight", fontSize = 11.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
+                    }
+                    if (targetWeight != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .width(18.dp)
+                                    .height(3.dp)
+                                    .background(Color(0xFF2563EB), RoundedCornerShape(2.dp))
+                            )
+                            Text("Target Weight (${formatWeightValue(targetWeight)} kg)", fontSize = 11.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun formatWeightValue(weight: Double): String {
     return if (weight % 1.0 == 0.0) {
         String.format(Locale.US, "%.1f", weight)
@@ -822,21 +1269,118 @@ private fun formatWeightValue(weight: Double): String {
     }
 }
 
-private fun showWeightDatePicker(context: Context, onDatePicked: (String) -> Unit) {
-    val cal = Calendar.getInstance()
+private val weightKolkataTz: TimeZone
+    get() = TimeZone.getTimeZone("Asia/Kolkata")
+
+private fun kolkataTodayIso(): String {
+    val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = weightKolkataTz }
+    return sdf.format(Calendar.getInstance(weightKolkataTz).time)
+}
+
+internal fun kolkataTodayDisplay(): String {
+    return kolkataTodayIso()
+}
+
+private fun parseWeightSortKey(dateStr: String, createdAt: String?): String {
+    val cal = parseWeightDateCal(dateStr, createdAt)
+    if (cal != null) {
+        return SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = weightKolkataTz }.format(cal.time)
+    }
+    return createdAt?.take(10) ?: ""
+}
+
+internal fun sortWeightEntriesDescending(entries: List<com.kavya.petcare.data.models.WeightEntryDto>): List<com.kavya.petcare.data.models.WeightEntryDto> {
+    return entries.sortedWith(
+        compareByDescending<com.kavya.petcare.data.models.WeightEntryDto> {
+            parseWeightSortKey(it.recordedDate, it.createdAt)
+        }
+            .thenByDescending { it.createdAt ?: "" }
+            .thenByDescending { it.id }
+    )
+}
+
+private fun parseWeightDateCal(dateStr: String, createdAt: String? = null): Calendar? {
+    val clean = dateStr.trim()
+    if (clean.isEmpty()) return null
+    val tz = weightKolkataTz
+    for (pat in listOf("yyyy-MM-dd", "MMM d, yyyy", "MMM dd, yyyy", "dd MMM yyyy", "yyyy/MM/dd")) {
+        try {
+            val sdf = SimpleDateFormat(pat, Locale.US).apply {
+                isLenient = false
+                timeZone = tz
+            }
+            val parsed = sdf.parse(clean)
+            if (parsed != null) {
+                return Calendar.getInstance(tz).apply { time = parsed }
+            }
+        } catch (_: Exception) {
+        }
+    }
+    // Legacy month-day format (e.g., "Nov 17")
+    if (Regex("^[A-Za-z]{3}\\s+\\d{1,2}$").matches(clean)) {
+        val yr = createdAt?.take(4)?.toIntOrNull() ?: Calendar.getInstance(tz).get(Calendar.YEAR)
+        try {
+            val sdf = SimpleDateFormat("MMM d, yyyy", Locale.US).apply {
+                isLenient = false
+                timeZone = tz
+            }
+            val parsed = sdf.parse("$clean, $yr")
+            if (parsed != null) {
+                return Calendar.getInstance(tz).apply { time = parsed }
+            }
+        } catch (_: Exception) {
+        }
+    }
+    return null
+}
+
+private fun isFutureWeightDate(dateStr: String): Boolean {
+    val parsedCal = parseWeightDateCal(dateStr) ?: return false
+    val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = weightKolkataTz }
+    return sdf.format(parsedCal.time) > kolkataTodayIso()
+}
+
+private fun kolkataEndOfTodayMillis(): Long {
+    return Calendar.getInstance(weightKolkataTz).apply {
+        set(Calendar.HOUR_OF_DAY, 23)
+        set(Calendar.MINUTE, 59)
+        set(Calendar.SECOND, 59)
+        set(Calendar.MILLISECOND, 999)
+    }.timeInMillis
+}
+
+private fun showWeightDatePicker(
+    context: Context,
+    initialDateStr: String = "",
+    onResult: (pickedDate: String?, error: String?) -> Unit
+) {
+    val tz = weightKolkataTz
+    val todayCal = Calendar.getInstance(tz)
+    val initialCal = parseWeightDateCal(initialDateStr)?.let { parsed ->
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = tz }
+        if (sdf.format(parsed.time) > kolkataTodayIso()) todayCal else parsed
+    } ?: todayCal
+
     DatePickerDialog(
         context,
         { _, year, month, dayOfMonth ->
-            val picked = Calendar.getInstance().apply {
+            val picked = Calendar.getInstance(tz).apply {
                 set(Calendar.YEAR, year)
                 set(Calendar.MONTH, month)
                 set(Calendar.DAY_OF_MONTH, dayOfMonth)
             }
-            val formatted = SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(picked.time)
-            onDatePicked(formatted)
+            val iso = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = tz }.format(picked.time)
+            if (iso > kolkataTodayIso()) {
+                onResult(null, "Future dates are not allowed. Please select today's date or a previous date.")
+            } else {
+                onResult(iso, null)
+            }
         },
-        cal.get(Calendar.YEAR),
-        cal.get(Calendar.MONTH),
-        cal.get(Calendar.DAY_OF_MONTH)
-    ).show()
+        initialCal.get(Calendar.YEAR),
+        initialCal.get(Calendar.MONTH),
+        initialCal.get(Calendar.DAY_OF_MONTH)
+    ).apply {
+        // Allow previous dates and today's date, block future dates
+        datePicker.maxDate = kolkataEndOfTodayMillis()
+    }.show()
 }

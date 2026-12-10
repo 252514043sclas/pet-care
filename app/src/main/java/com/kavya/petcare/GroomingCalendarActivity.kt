@@ -33,11 +33,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.kavya.petcare.data.models.GroomingReminderDto
+import com.kavya.petcare.notifications.GroomingNotificationScheduler
 import com.kavya.petcare.ui.*
 import com.kavya.petcare.ui.theme.PetCareTheme
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 
 class GroomingCalendarActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -250,7 +252,7 @@ fun GroomingCalendarScreen(
                             reminder = reminder,
                             onToggleStatus = {
                                 val targetStatus = if (reminder.isCompleted) "Scheduled" else "Completed"
-                                viewModel.updateGroomingStatus(reminder.id, targetStatus) { success, _ ->
+                                viewModel.updateGroomingStatus(reminder.id, targetStatus) { success, err ->
                                     if (success) {
                                         val toastMsg = if (targetStatus == "Completed") {
                                             "Marked '${reminder.activity}' as Completed! 🎉"
@@ -258,6 +260,8 @@ fun GroomingCalendarScreen(
                                             "Moved '${reminder.activity}' back to Scheduled."
                                         }
                                         Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, err ?: "Could not update reminder status", Toast.LENGTH_LONG).show()
                                     }
                                 }
                             },
@@ -686,26 +690,51 @@ private fun EditGroomingReminderDialog(
     var editTime by remember { mutableStateOf(reminder.reminderTime) }
     var editPetId by remember { mutableStateOf(reminder.petId) }
     var editNotification by remember { mutableStateOf(reminder.notificationEnabled) }
+    var editError by remember { mutableStateOf<String?>(null) }
 
-    val cal = Calendar.getInstance()
+    val tz = remember { TimeZone.getTimeZone("Asia/Kolkata") }
 
-    val datePickerDialog = remember {
+    fun openEditDatePicker() {
+        val todayIso = GroomingNotificationScheduler.kolkataTodayIso()
+        val seedDate = if (editDate >= todayIso) editDate else todayIso
+        val cal = Calendar.getInstance(tz)
+        val parts = seedDate.split("-").mapNotNull { it.toIntOrNull() }
+        val initY = parts.getOrNull(0) ?: cal.get(Calendar.YEAR)
+        val initM = parts.getOrNull(1)?.minus(1) ?: cal.get(Calendar.MONTH)
+        val initD = parts.getOrNull(2) ?: cal.get(Calendar.DAY_OF_MONTH)
+
         DatePickerDialog(
             context,
             { _, year, month, dayOfMonth ->
-                val chosen = Calendar.getInstance().apply {
+                val chosen = Calendar.getInstance(tz).apply {
                     set(year, month, dayOfMonth)
                 }
-                val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-                editDate = sdf.format(chosen.time)
+                val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                    timeZone = tz
+                }
+                val chosenIso = sdf.format(chosen.time)
+                if (chosenIso < GroomingNotificationScheduler.kolkataTodayIso()) {
+                    editError = "Past dates are not allowed. Please select today's date or a future date."
+                } else {
+                    editDate = chosenIso
+                    editError = null
+                }
             },
-            cal.get(Calendar.YEAR),
-            cal.get(Calendar.MONTH),
-            cal.get(Calendar.DAY_OF_MONTH)
-        )
+            initY,
+            initM,
+            initD
+        ).apply {
+            datePicker.minDate = GroomingNotificationScheduler.kolkataTodayStartMillis()
+        }.show()
     }
 
-    val timePickerDialog = remember {
+    fun openEditTimePicker() {
+        val cal = Calendar.getInstance(tz)
+        GroomingNotificationScheduler.parseDateTimeToMillis(
+            editDate.ifBlank { GroomingNotificationScheduler.kolkataTodayIso() },
+            editTime
+        )?.let { cal.timeInMillis = it }
+
         TimePickerDialog(
             context,
             { _, hourOfDay, minute ->
@@ -715,12 +744,22 @@ private fun EditGroomingReminderDialog(
                     hourOfDay > 12 -> hourOfDay - 12
                     else -> hourOfDay
                 }
-                editTime = String.format(Locale.US, "%d:%02d %s", hour12, minute, amPm)
+                val chosenTime = String.format(Locale.US, "%d:%02d %s", hour12, minute, amPm)
+                editTime = chosenTime
+                val todayIso = GroomingNotificationScheduler.kolkataTodayIso()
+                if (editDate == todayIso) {
+                    val ms = GroomingNotificationScheduler.parseDateTimeToMillis(editDate, chosenTime)
+                    if (ms == null || ms <= System.currentTimeMillis()) {
+                        editError = "Selected time has already passed. Please choose a future time for today."
+                        return@TimePickerDialog
+                    }
+                }
+                editError = null
             },
             cal.get(Calendar.HOUR_OF_DAY),
             cal.get(Calendar.MINUTE),
             false
-        )
+        ).show()
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -783,11 +822,26 @@ private fun EditGroomingReminderDialog(
                 // Activity field
                 PetTextField(
                     value = editActivity,
-                    onValueChange = { editActivity = it },
+                    onValueChange = { editActivity = it; editError = null },
                     label = "Grooming Activity",
                     placeholder = "e.g., Bathing, Nail Trim",
                     leadingIcon = Icons.Default.ContentCut
                 )
+
+                if (editError != null) {
+                    Surface(
+                        color = AlertRoseSoft,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = editError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlertRose,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
 
                 // Date Picker trigger
                 Column {
@@ -803,7 +857,7 @@ private fun EditGroomingReminderDialog(
                         color = SoftBackground,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { datePickerDialog.show() }
+                            .clickable { openEditDatePicker() }
                             .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
                     ) {
                         Row(
@@ -837,7 +891,7 @@ private fun EditGroomingReminderDialog(
                         color = SoftBackground,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { timePickerDialog.show() }
+                            .clickable { openEditTimePicker() }
                             .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
                     ) {
                         Row(
@@ -899,11 +953,25 @@ private fun EditGroomingReminderDialog(
 
                     Button(
                         onClick = {
-                            if (editActivity.isNotBlank() && editDate.isNotBlank() && editTime.isNotBlank()) {
-                                onSave(editPetId, editActivity.trim(), editDate.trim(), editTime.trim(), editNotification)
-                            } else {
-                                Toast.makeText(context, "Please complete all fields", Toast.LENGTH_SHORT).show()
+                            if (editActivity.isBlank() || editDate.isBlank() || editTime.isBlank()) {
+                                editError = "Please complete activity, date, and time."
+                                return@Button
                             }
+                            val todayIso = GroomingNotificationScheduler.kolkataTodayIso()
+                            if (editDate.trim() < todayIso) {
+                                editError = "Past dates are not allowed. Please select today's date or a future date."
+                                return@Button
+                            }
+                            val ms = GroomingNotificationScheduler.parseDateTimeToMillis(editDate.trim(), editTime.trim())
+                            if (ms == null) {
+                                editError = "Please choose a valid date and time."
+                                return@Button
+                            }
+                            if (ms <= System.currentTimeMillis()) {
+                                editError = "Selected time has already passed. Please choose a future time for today."
+                                return@Button
+                            }
+                            onSave(editPetId, editActivity.trim(), editDate.trim(), editTime.trim(), editNotification)
                         },
                         modifier = Modifier.weight(1.3f),
                         shape = RoundedCornerShape(12.dp),

@@ -381,6 +381,9 @@ data class EligibleVaccinationDto(
     @SerializedName("pet_name") val petName: String = "",
     @SerializedName("pet_species") val petSpecies: String = "",
     @SerializedName("vaccine_name") val vaccineName: String = "",
+    @SerializedName("scheduled_date") val scheduledDate: String? = null,
+    @SerializedName("vaccination_status") val vaccinationStatus: String = "upcoming",
+    @SerializedName("completed_date") val completedDate: String? = null,
     @SerializedName("vaccination_date") val vaccinationDate: String = "",
     @SerializedName("next_due_date") val nextDueDate: String = "",
     @SerializedName("reminder_date") val reminderDate: String? = null,
@@ -388,6 +391,7 @@ data class EligibleVaccinationDto(
     @SerializedName("batch_number") val batchNumber: String? = null,
     @SerializedName("clinic_name") val clinicName: String? = null,
     @SerializedName("notes") val notes: String? = null,
+    @SerializedName("veterinarian_notes") val veterinarianNotes: String? = null,
     @SerializedName("notification_enabled") val notificationEnabled: Boolean = true,
     @SerializedName("days_until_due") val daysUntilDue: Int = 0,
     @SerializedName("status") val status: String = "",
@@ -568,15 +572,19 @@ data class PetVaccinationDto(
     @SerializedName("id") val id: Int = 0,
     @SerializedName("pet_id") val petId: Int = 0,
     @SerializedName("vaccine_name") val vaccineName: String = "",
-    @SerializedName("vaccination_date") val vaccinationDate: String = "",
-    @SerializedName("next_due_date") val nextDueDate: String = "",
+    @SerializedName("scheduled_date") val scheduledDate: String? = null,
+    @SerializedName("vaccination_status") val vaccinationStatus: String = "upcoming", // completed, upcoming, not_scheduled
+    @SerializedName("completed_date") val completedDate: String? = null,
+    @SerializedName("vaccination_date") val vaccinationDate: String? = null,
+    @SerializedName("next_due_date") val nextDueDate: String? = null,
     @SerializedName("reminder_date") val reminderDate: String? = null,
     @SerializedName("reminder_time") val reminderTime: String? = null,
     @SerializedName("batch_number") val batchNumber: String? = null,
     @SerializedName("clinic_name") val clinicName: String? = null,
     @SerializedName("notes") val notes: String? = null,
+    @SerializedName("veterinarian_notes") val veterinarianNotes: String? = null,
     @SerializedName("notification_enabled") val notificationEnabled: Boolean = true,
-    @SerializedName("status") val status: String = "UP TO DATE", // UP TO DATE, DUE SOON, OVERDUE
+    @SerializedName("status") val status: String = "UP TO DATE",
     @SerializedName("reminder_status") val reminderStatus: String = "Upcoming",
     @SerializedName("days_until_due") val daysUntilDue: Int = 0,
     @SerializedName("due_description") val dueDescription: String = "",
@@ -587,19 +595,60 @@ data class PetVaccinationDto(
 data class CreateVaccinationRequest(
     @SerializedName("pet_id") val petId: Int? = null,
     @SerializedName("vaccine_name") val vaccineName: String,
-    @SerializedName("vaccination_date") val vaccinationDate: String,
-    @SerializedName("next_due_date") val nextDueDate: String,
+    @SerializedName("vaccination_status") val vaccinationStatus: String? = null,
+    @SerializedName("scheduled_date") val scheduledDate: String? = null,
+    @SerializedName("completed_date") val completedDate: String? = null,
+    @SerializedName("vaccination_date") val vaccinationDate: String? = null,
+    @SerializedName("next_due_date") val nextDueDate: String? = null,
     @SerializedName("reminder_date") val reminderDate: String? = null,
     @SerializedName("reminder_time") val reminderTime: String? = null,
     @SerializedName("batch_number") val batchNumber: String? = null,
     @SerializedName("clinic_name") val clinicName: String? = null,
     @SerializedName("notes") val notes: String? = null,
-    @SerializedName("notification_enabled") val notificationEnabled: Boolean = true
+    @SerializedName("veterinarian_notes") val veterinarianNotes: String? = null,
+    @SerializedName("notification_enabled") val notificationEnabled: Boolean = true,
+    @SerializedName("client_today") val clientToday: String? = null
+)
+
+data class CompleteVaccinationRequest(
+    @SerializedName("completed") val completed: Boolean = true,
+    @SerializedName("completed_date") val completedDate: String? = null,
+    @SerializedName("next_due_date") val nextDueDate: String? = null,
+    @SerializedName("veterinarian_notes") val veterinarianNotes: String? = null,
+    @SerializedName("client_today") val clientToday: String? = null
+)
+
+data class VaccinationSummaryDto(
+    @SerializedName("total") val total: Int = 0,
+    @SerializedName("completed") val completed: Int = 0,
+    @SerializedName("upcoming") val upcoming: Int = 0,
+    @SerializedName("not_scheduled") val notScheduled: Int = 0
+)
+
+data class VaccinationCatalogueItemDto(
+    @SerializedName("id") val id: Int = 0,
+    @SerializedName("species_key") val speciesKey: String = "",
+    @SerializedName("species_display") val speciesDisplay: String = "",
+    @SerializedName("vaccine_name") val vaccineName: String = "",
+    @SerializedName("category") val category: String = "",
+    @SerializedName("default_interval_days") val defaultIntervalDays: Int? = null,
+    @SerializedName("veterinary_guidance") val veterinaryGuidance: String = "",
+    @SerializedName("is_routine") val isRoutine: Boolean = true,
+    @SerializedName("display_order") val displayOrder: Int = 0
+)
+
+data class VaccinationCatalogueResponseDto(
+    @SerializedName("species") val species: String = "",
+    @SerializedName("species_key") val speciesKey: String = "",
+    @SerializedName("has_routine_schedule") val hasRoutineSchedule: Boolean = false,
+    @SerializedName("advisory_note") val advisoryNote: String = "",
+    @SerializedName("items") val items: List<VaccinationCatalogueItemDto> = emptyList()
 )
 
 data class VaccinationOverviewDto(
     @SerializedName("overall_status") val overallStatus: String = "NO RECORDS",
     @SerializedName("total_vaccines") val totalVaccines: Int = 0,
+    @SerializedName("summary") val summary: VaccinationSummaryDto = VaccinationSummaryDto(),
     @SerializedName("vaccinations") val vaccinations: List<PetVaccinationDto> = emptyList()
 )
 

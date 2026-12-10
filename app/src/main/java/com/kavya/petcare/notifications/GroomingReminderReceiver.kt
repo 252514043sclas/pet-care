@@ -77,11 +77,17 @@ class GroomingReminderReceiver : BroadcastReceiver() {
             }
         }
 
+        if (GroomingNotificationScheduler.wasTriggered(context, reminderId, reminderDate, reminderTime)) {
+            Log.d(TAG, "Suppressing duplicate grooming notification for reminder $reminderId ($reminderDate $reminderTime)")
+            return
+        }
+
         // Ensure notification channel exists
         GroomingNotificationScheduler.createNotificationChannel(context)
 
+        val datePart = if (reminderDate.isNotBlank()) "$reminderDate at " else ""
         val title = "Grooming Care: $activity"
-        val body = "Time for $petName's $activity routine! ($reminderTime)"
+        val body = "Time for $petName's $activity routine! ($datePart$reminderTime)"
 
         val contentIntent = Intent(context, GroomingCalendarActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -113,6 +119,7 @@ class GroomingReminderReceiver : BroadcastReceiver() {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         ) {
             try {
+                GroomingNotificationScheduler.markTriggered(context, reminderId, reminderDate, reminderTime)
                 NotificationManagerCompat.from(context).notify(requestCode, notification)
                 Log.d(TAG, "Posted notification for grooming activity '$activity'")
             } catch (se: SecurityException) {
