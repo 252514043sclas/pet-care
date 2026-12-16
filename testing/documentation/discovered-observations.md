@@ -20,3 +20,8 @@ No application source code was silently modified while building `testing/`. The 
 
 5. **[Informational] Dual GitHub Remotes Mentioned (`pet-care` & `petcareweb`)**
    - **Evidence**: Local git workspace `PetCare` is linked to `origin` = `https://github.com/252514043sclas/pet-care.git`, while `web-app/` is tracked inside the same repository (not as a nested git repository).
+
+6. **[High Severity — Strict SQL Mode Defect] `POST /api/pets` Fails Under MySQL 8 Strict Mode When `health_score` Is Omitted**
+   - **Evidence**: `database/schema.sql` line 73 defines `pets.health_score INT NOT NULL DEFAULT 95`, whereas `PetController::store()` explicitly binds `':health_score' => isset($input['health_score']) ? (int)$input['health_score'] : null`. On strict MySQL 8 (`STRICT_TRANS_TABLES`), omitting `health_score` triggers HTTP `500` (`SQLSTATE[23000]: 1048 Column 'health_score' cannot be null`).
+   - **Recommendation**: Default `':health_score'` in `PetController::store()` to `95` (or omit when unset so MySQL uses `DEFAULT 95`), or alter `pets.health_score` to allow `NULL` or apply `DEFAULT 95`.
+

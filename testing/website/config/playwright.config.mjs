@@ -26,6 +26,6 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
     viewport: { width: 1366, height: 860 },
-    ...(process.env.CI ? {} : hasChrome ? { channel: 'chrome' } : hasEdge ? { channel: 'msedge' } : {}),
+    ...(hasChrome ? { channel: 'chrome' } : hasEdge ? { channel: 'msedge' } : {}),
   },
 });

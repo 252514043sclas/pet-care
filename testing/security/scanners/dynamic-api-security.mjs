@@ -55,6 +55,7 @@ export async function runDynamicApiSecuritySuite(apiBase) {
       breed: 'Pug',
       age_years: 2,
       weight_kg: 7.5,
+      health_score: 95,
     }, { headers: authA });
     const petAId = petRes.data?.data?.id || petRes.data?.data?.pet?.id;
 

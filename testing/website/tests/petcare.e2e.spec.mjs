@@ -77,6 +77,7 @@ test.describe('PetCare Website E2E Verification Suite', () => {
       breed: 'Golden Retriever',
       age_years: 3,
       weight_kg: 18.2,
+      health_score: 95,
     }, { headers: { Authorization: `Bearer ${token}` } });
 
     await page.reload();
@@ -102,6 +103,7 @@ test.describe('PetCare Website E2E Verification Suite', () => {
       breed: 'Beagle',
       age_years: 2,
       weight_kg: 9.5,
+      health_score: 95,
     }, { headers: { Authorization: `Bearer ${token}` } });
     const petId = petRes.data?.data?.id || petRes.data?.data?.pet?.id;
 
@@ -138,6 +140,7 @@ test.describe('PetCare Website E2E Verification Suite', () => {
       breed: 'Pomeranian',
       age_years: 1,
       weight_kg: 4.5,
+      health_score: 95,
     }, { headers: { Authorization: `Bearer ${token}` } });
 
     await page.reload();

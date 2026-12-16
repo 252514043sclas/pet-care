@@ -121,6 +121,7 @@ export async function runMobileApiAndStaticChecks(repoRoot, apiBase) {
         breed: 'Labrador',
         age_years: 2,
         weight_kg: 12.0,
+        health_score: 95,
       }, { headers: authA });
       petId = res.data?.data?.id || res.data?.data?.pet?.id || 0;
       if (petId <= 0) throw new Error('Pet creation returned invalid pet ID');

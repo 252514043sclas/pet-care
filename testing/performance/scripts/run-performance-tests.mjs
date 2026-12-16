@@ -56,6 +56,7 @@ async function main() {
         breed: 'Beagle',
         age_years: 2,
         weight_kg: 10.0,
+        health_score: 95,
       }, { headers: { Authorization: `Bearer ${ephemeralUser.token}` } });
       const petId = petRes.data?.data?.id || petRes.data?.data?.pet?.id;
 
