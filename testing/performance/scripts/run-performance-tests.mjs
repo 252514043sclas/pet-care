@@ -63,7 +63,7 @@ async function main() {
         { id: 'PERF-001', module: 'API Response Time', name: 'Baseline GET /api/health-check (2 VUs, 3s)', url: `${env.apiUrl}/health-check`, connections: 2, duration: 3, headers: {} },
         { id: 'PERF-045', module: 'Core API Workflows', name: 'Concurrent GET /api/dashboard (5 VUs, 4s)', url: `${env.apiUrl}/dashboard`, connections: 5, duration: 4, headers: { Authorization: `Bearer ${ephemeralUser.token}` } },
         { id: 'PERF-090', module: 'Database Query Load', name: `Concurrent GET /api/pets/${petId}/weights (5 VUs, 4s)`, url: `${env.apiUrl}/pets/${petId}/weights`, connections: 5, duration: 4, headers: { Authorization: `Bearer ${ephemeralUser.token}` } },
-        { id: 'PERF-135', module: 'Vaccination Schedule Load', name: `Concurrent GET /api/vaccination-reminders?pet_id=${petId} (8 VUs, 4s)`, url: `${env.apiUrl}/vaccination-reminders?pet_id=${petId}`, connections: 8, duration: 4, headers: { Authorization: `Bearer ${ephemeralUser.token}` } },
+        { id: 'PERF-135', module: 'Grooming Schedule Load', name: `Concurrent GET /api/grooming/reminders?pet_id=${petId} (8 VUs, 4s)`, url: `${env.apiUrl}/grooming/reminders?pet_id=${petId}`, connections: 8, duration: 4, headers: { Authorization: `Bearer ${ephemeralUser.token}` } },
         { id: 'PERF-200', module: 'Controlled Spike Test', name: 'Spike GET /api/diet/foods/safe-toxic (10 VUs, 4s)', url: `${env.apiUrl}/diet/foods/safe-toxic`, connections: Math.min(10, env.perfMaxVus), duration: Math.min(4, env.perfDurationSec), headers: {} },
       ];
 

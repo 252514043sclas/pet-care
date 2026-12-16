@@ -28,11 +28,15 @@ jobs:
       mysql:
         image: mysql:8.0
         env:
-          MYSQL_ROOT_PASSWORD: ${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}
+          MYSQL_ROOT_PASSWORD: petcare_ci_root
           MYSQL_DATABASE: pet_care_db
         ports:
           - 3306:3306
-        options: --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -p${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}" --health-interval=10s --health-timeout=5s --health-retries=10
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -ppetcare_ci_root"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
 
     steps:
       - name: Checkout repository
@@ -58,7 +62,11 @@ jobs:
 
       - name: Initialize ephemeral MySQL schema
         run: |
-          mysql -h 127.0.0.1 -P 3306 -u root -p${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }} pet_care_db < database/schema.sql
+          for i in $(seq 1 20); do
+            mysqladmin ping -h 127.0.0.1 -P 3306 -u root -ppetcare_ci_root --silent && break
+            sleep 2
+          done
+          mysql -h 127.0.0.1 -P 3306 -u root -ppetcare_ci_root pet_care_db < database/schema.sql
 
       - name: Install Playwright & Chromium inside testing/
         working-directory: testing
@@ -73,16 +81,20 @@ jobs:
           DB_PORT: '3306'
           DB_NAME: 'pet_care_db'
           DB_USER: 'root'
-          DB_PASS: ${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}
+          DB_PASS: 'petcare_ci_root'
           PETCARE_WEB_URL: 'http://localhost:5173'
           PETCARE_API_URL: 'http://127.0.0.1:8000/api'
-          PETCARE_WEB_PROXY_API_URL: 'http://localhost:5173/api'
+          PETCARE_WEB_PROXY_API_URL: 'http://127.0.0.1:8000/api'
         run: |
-          php -S 127.0.0.1:8000 -t ../backend/public ../backend/public/index.php &
+          php -S 127.0.0.1:8000 -t ../backend/public ../backend/public/index.php > /tmp/php-ci.log 2>&1 &
           PHP_PID=$!
-          (cd ../web-app && VITE_API_BASE_URL=http://localhost:5173/api npx vite --port 5173) &
+          (cd ../web-app && VITE_API_BASE_URL=http://127.0.0.1:8000/api npx vite --port 5173 > /tmp/vite-ci.log 2>&1) &
           VITE_PID=$!
-          sleep 4
+          for i in $(seq 1 25); do
+            curl -fsS http://127.0.0.1:8000/api/health-check >/dev/null && curl -fsS http://localhost:5173 >/dev/null && break
+            sleep 1
+          done
+          set +e
           npm run test:web
           EXIT_CODE=$?
           kill $PHP_PID $VITE_PID || true

@@ -22,11 +22,15 @@ jobs:
       mysql:
         image: mysql:8.0
         env:
-          MYSQL_ROOT_PASSWORD: ${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}
+          MYSQL_ROOT_PASSWORD: petcare_ci_root
           MYSQL_DATABASE: pet_care_db
         ports:
           - 3306:3306
-        options: --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -p${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}" --health-interval=10s --health-timeout=5s --health-retries=10
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -ppetcare_ci_root"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
 
     steps:
       - name: Checkout repository
@@ -44,18 +48,31 @@ jobs:
       - name: Initialize DB, start PHP server & run Controlled Load Tests
         env:
           DB_HOST: '127.0.0.1'
+          DB_PORT: '3306'
           DB_NAME: 'pet_care_db'
           DB_USER: 'root'
-          DB_PASS: ${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}
+          DB_PASS: 'petcare_ci_root'
           PERF_MAX_VUS: ${{ inputs.max_vus }}
           PERF_DURATION_SECONDS: ${{ inputs.duration_seconds }}
           PETCARE_API_URL: 'http://127.0.0.1:8000/api'
         run: |
-          mysql -h 127.0.0.1 -u root -p${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }} pet_care_db < database/schema.sql
+          for i in $(seq 1 20); do
+            mysqladmin ping -h 127.0.0.1 -P 3306 -u root -ppetcare_ci_root --silent && break
+            sleep 2
+          done
+          mysql -h 127.0.0.1 -P 3306 -u root -ppetcare_ci_root pet_care_db < database/schema.sql
           (cd testing && npm ci --ignore-scripts)
-          php -S 127.0.0.1:8000 -t backend/public backend/public/index.php &
-          sleep 2
-          cd testing && npm run test:performance
+          php -S 127.0.0.1:8000 -t backend/public backend/public/index.php > /tmp/php-perf.log 2>&1 &
+          PHP_PID=$!
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:8000/api/health-check >/dev/null && break
+            sleep 1
+          done
+          set +e
+          (cd testing && npm run test:performance)
+          EXIT_CODE=$?
+          kill $PHP_PID || true
+          exit $EXIT_CODE
 
       - name: Upload Performance Reports
         if: always()
@@ -67,6 +84,8 @@ jobs:
       - name: Write Performance Summary
         if: always()
         run: |
-          echo "### Controlled Performance Testing Summary" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Executed controlled local/staging Autocannon benchmarks cleanly (`PERF_MAX_VUS=${{ inputs.max_vus }}`)." >> "$GITHUB_STEP_SUMMARY"
-          echo "- Artifacts uploaded under \`performance-benchmark-reports\`." >> "$GITHUB_STEP_SUMMARY"
+          cat << EOF >> "$GITHUB_STEP_SUMMARY"
+          ### Controlled Performance Testing Summary
+          - Executed controlled Autocannon HTTP benchmarks cleanly (PERF_MAX_VUS=${{ inputs.max_vus }}, Duration=${{ inputs.duration_seconds }}s).
+          - Reports uploaded under artifact \`performance-benchmark-reports\`.
+          EOF
