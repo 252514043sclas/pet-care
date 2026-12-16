@@ -1,0 +1,85 @@
+name: Backend API & Unit Testing (Pytest)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'backend/**'
+      - 'database/schema.sql'
+      - 'testing/pytest_api/**'
+      - '.github/workflows/backend-pytest.yml'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  pytest-api-suite:
+    name: PHP Syntax & Pytest API E2E
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: petcare_ci_root
+          MYSQL_DATABASE: pet_care_db
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -ppetcare_ci_root"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_mysql, json, mbstring, openssl, curl
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python test dependencies
+        run: pip install pytest pytest-html requests
+
+      - name: PHP Syntax Lint
+        run: find backend/src backend/public -name "*.php" -exec php -l {} +
+
+      - name: Initialize MySQL schema & run Pytest API Suite
+        env:
+          DB_HOST: '127.0.0.1'
+          DB_PORT: '3306'
+          DB_NAME: 'pet_care_db'
+          DB_USER: 'root'
+          DB_PASS: 'petcare_ci_root'
+          PETCARE_API_URL: 'http://127.0.0.1:8000/api'
+        run: |
+          for i in $(seq 1 20); do
+            mysqladmin ping -h 127.0.0.1 -P 3306 -u root -ppetcare_ci_root --silent && break
+            sleep 2
+          done
+          mysql -h 127.0.0.1 -P 3306 -u root -ppetcare_ci_root pet_care_db < database/schema.sql
+          php -S 127.0.0.1:8000 -t backend/public backend/public/index.php > /tmp/php-pytest.log 2>&1 &
+          PHP_PID=$!
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:8000/api/health-check >/dev/null && break
+            sleep 1
+          done
+          mkdir -p testing/pytest_api/reports
+          set +e
+          pytest testing/pytest_api/test_api_e2e.py -v --junitxml=testing/pytest_api/reports/pytest-junit.xml --html=testing/pytest_api/reports/pytest-report.html --self-contained-html
+          EXIT_CODE=$?
+          kill $PHP_PID || true
+          exit $EXIT_CODE
+
+      - name: Upload Pytest Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-pytest-reports
+          path: testing/pytest_api/reports/

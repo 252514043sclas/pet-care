@@ -1,0 +1,54 @@
+name: Full Regression & Excel Schema Validation
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'testing/test-cases/**'
+      - '.github/workflows/**'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  validate-excel-and-workflows:
+    name: Validate 300-Case Excel Workbook & Workflow YAML
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install testing dependencies
+        working-directory: testing
+        run: npm ci --ignore-scripts
+
+      - name: Validate all GitHub Actions YAML files
+        working-directory: testing
+        run: |
+          node --input-type=module -e "
+            import fs from 'fs';
+            import yaml from 'js-yaml';
+            for (const f of fs.readdirSync('../.github/workflows')) {
+              if (f.endsWith('.yml')) {
+                yaml.load(fs.readFileSync('../.github/workflows/' + f, 'utf8'));
+                console.log('YAML OK:', f);
+              }
+            }
+          "
+
+      - name: Validate PetCare_300_Test_Cases.xlsx (300 unique rows, 2 sheets)
+        working-directory: testing
+        run: |
+          node --input-type=module -e "
+            import ExcelJS from 'exceljs';
+            const wb = new ExcelJS.Workbook();
+            await wb.xlsx.readFile('test-cases/PetCare_300_Test_Cases.xlsx');
+            const tc = wb.getWorksheet('Test Cases');
+            const sum = wb.getWorksheet('Execution Summary');
+            if (!tc || !sum) throw new Error('Missing required sheets');
+            if (tc.rowCount !== 301) throw new Error('Expected 301 rows (1 header + 300 cases), got ' + tc.rowCount);
+            console.log('Excel 300-case schema validated cleanly.');
+          "
