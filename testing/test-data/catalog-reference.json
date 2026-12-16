@@ -1,0 +1,32 @@
+{
+  "species": ["Dog", "Cat", "Rabbit", "Hamster", "Pigeon", "Fish"],
+  "webRoutes": [
+    "/welcome", "/login", "/signup", "/", "/pets/new", "/profile",
+    "/diet", "/diet/foods", "/diet/weight", "/care", "/health",
+    "/reminders/vaccinations", "/reminders/medications", "/reminders/appointments",
+    "/ai-chat", "/settings"
+  ],
+  "androidActivities": [
+    "SplashActivity", "OnboardingActivity", "LoginActivity", "SignUpActivity",
+    "SelectPetTypeActivity", "AddPetProfileActivity", "HomeDashboardActivity",
+    "PetDetailProfileActivity", "DietHomeActivity", "DietPlanActivity",
+    "MealLogActivity", "SafeVsToxicFoodsActivity", "WeightTrackerActivity",
+    "GroomingHomeActivity", "AddReminderActivity", "GroomingCalendarActivity",
+    "GroomingGuideActivity", "HealthScoreDetailActivity", "DiseaseDetailActivity",
+    "VaccinationDetailActivity", "VaccinationRemindersActivity",
+    "MedicationRemindersActivity", "AppointmentRemindersActivity",
+    "AIChatActivity", "SettingsActivity"
+  ],
+  "vaccinesBySpecies": {
+    "Dog": ["DHPP", "Rabies", "Leptospirosis", "Bordetella"],
+    "Cat": ["FVRCP", "Rabies", "FeLV"],
+    "Rabbit": ["Myxomatosis", "RHDV1", "RHDV2"],
+    "Hamster": [],
+    "Pigeon": ["PMV-1", "Pigeon pox"]
+  },
+  "foods": {
+    "safeDog": ["Cooked Chicken", "Boiled Pumpkin", "Blueberries"],
+    "toxicDog": ["Chocolate", "Grapes", "Xylitol"],
+    "unknown": ["Dragonfruit Puree Special"]
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "petcare-testing-framework",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Isolated E2E Mobile, Website, Security, and Performance Testing Framework for PetCare",
+  "type": "module",
+  "scripts": {
+    "generate:excel": "node test-cases/generate_suite_workbook.mjs",
+    "test:mobile": "node mobile/tests/run-mobile-tests.mjs",
+    "test:web": "node website/tests/run-web-tests.mjs",
+    "test:security": "node security/scanners/run-security-tests.mjs",
+    "test:performance": "node performance/scripts/run-performance-tests.mjs",
+    "validate:yaml": "node -e \"import('fs').then(async fs=>{const yaml=(await import('js-yaml')).default;for(const f of ['mobile-tests.yml','website-tests.yml','security-tests.yml','performance-tests.yml']){const p='../.github/workflows/'+f;yaml.load(fs.readFileSync(p,'utf8'));console.log('YAML OK:',f);}})\""
+  },
+  "dependencies": {
+    "axios": "^1.7.9",
+    "exceljs": "^4.4.0",
+    "js-yaml": "^4.1.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.50.0",
+    "autocannon": "^8.0.0",
+    "playwright": "^1.50.0",
+    "webdriverio": "^9.7.0"
+  }
+}

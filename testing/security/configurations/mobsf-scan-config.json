@@ -1,0 +1,13 @@
+{
+  "scan_target": "app/build/outputs/apk/debug/app-debug.apk",
+  "scan_type": "apk",
+  "checks": [
+    "manifest_cleartext_traffic",
+    "exported_activities_and_receivers",
+    "debuggable_flag",
+    "backup_flag",
+    "hardcoded_api_urls_and_secrets",
+    "permissions_least_privilege"
+  ],
+  "environment": "local-or-ci-artifact-only"
+}

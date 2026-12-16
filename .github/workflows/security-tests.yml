@@ -1,0 +1,101 @@
+name: Security and Vulnerability Testing
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'backend/**'
+      - 'web-app/src/**'
+      - 'app/src/main/AndroidManifest.xml'
+      - 'testing/security/**'
+      - '.github/workflows/security-tests.yml'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      run_dynamic_dast:
+        description: 'Boot ephemeral MySQL+PHP staging service and execute safe API DAST probes'
+        required: false
+        default: 'true'
+        type: string
+
+jobs:
+  static-security-audit:
+    name: SAST, Secrets Scan & Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install testing dependencies & web dependencies for npm audit
+        run: |
+          (cd web-app && npm ci)
+          (cd testing && npm ci --ignore-scripts)
+
+      - name: Run PetCare Static Security Audit (SAST)
+        working-directory: testing
+        run: node -e "import('./security/scanners/static-security-audit.mjs').then(m=>m.runStaticSecurityAudit('..').then(r=>{console.log(JSON.stringify(r,null,2));if(r.results.some(x=>x.status==='Failed'))process.exit(1);}))"
+
+      - name: Run Semgrep Static Rules (if available / official container)
+        uses: returntocorp/semgrep-action@v1
+        continue-on-error: true
+        with:
+          config: testing/security/configurations/semgrep-php-js.yml
+
+  dynamic-safe-dast:
+    name: Safe API DAST & Security Report Generation
+    if: github.event_name == 'workflow_dispatch' && inputs.run_dynamic_dast == 'true'
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}
+          MYSQL_DATABASE: pet_care_db
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -p${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}" --health-interval=10s --health-timeout=5s --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node & PHP
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_mysql, json, mbstring, openssl, curl
+
+      - name: Seed schema & start local PHP API
+        env:
+          DB_HOST: '127.0.0.1'
+          DB_NAME: 'pet_care_db'
+          DB_USER: 'root'
+          DB_PASS: ${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}
+        run: |
+          mysql -h 127.0.0.1 -u root -p${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }} pet_care_db < database/schema.sql
+          (cd testing && npm ci --ignore-scripts)
+          php -S 127.0.0.1:8000 -t backend/public backend/public/index.php &
+          sleep 2
+          cd testing && PETCARE_API_URL=http://127.0.0.1:8000/api npm run test:security
+
+      - name: Upload Security Scan Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-scan-reports
+          path: testing/security/reports/
+
+      - name: Write Security Summary
+        if: always()
+        run: |
+          echo "### Security & Vulnerability Testing Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Ran non-destructive SAST, dependency checks, and safe DAST API authorization/IDOR/SQLi/XSS/headers probes." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,105 @@
+name: Website Automated Testing
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'web-app/**'
+      - 'testing/website/**'
+      - '.github/workflows/website-tests.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'web-app/**'
+      - 'testing/website/**'
+  workflow_dispatch:
+    inputs:
+      run_e2e_browser:
+        description: 'Execute headless Playwright UI specs against ephemeral PHP + MySQL stack'
+        required: false
+        default: 'true'
+        type: string
+
+jobs:
+  web-build-and-playwright:
+    name: Web Build, Lint & Playwright E2E
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}
+          MYSQL_DATABASE: pet_care_db
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -p${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}" --health-interval=10s --health-timeout=5s --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup PHP & Extensions
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_mysql, json, mbstring, openssl, curl
+
+      - name: Build & Lint React Web Application
+        working-directory: web-app
+        run: |
+          npm ci
+          npm run build
+          npm run lint
+
+      - name: Initialize ephemeral MySQL schema
+        run: |
+          mysql -h 127.0.0.1 -P 3306 -u root -p${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }} pet_care_db < database/schema.sql
+
+      - name: Install Playwright & Chromium inside testing/
+        working-directory: testing
+        run: |
+          npm ci
+          npx playwright install chromium
+
+      - name: Start PHP API & Vite Dev Server, then run Playwright Suite
+        working-directory: testing
+        env:
+          DB_HOST: '127.0.0.1'
+          DB_PORT: '3306'
+          DB_NAME: 'pet_care_db'
+          DB_USER: 'root'
+          DB_PASS: ${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}
+          PETCARE_WEB_URL: 'http://localhost:5173'
+          PETCARE_API_URL: 'http://127.0.0.1:8000/api'
+          PETCARE_WEB_PROXY_API_URL: 'http://localhost:5173/api'
+        run: |
+          php -S 127.0.0.1:8000 -t ../backend/public ../backend/public/index.php &
+          PHP_PID=$!
+          (cd ../web-app && VITE_API_BASE_URL=http://localhost:5173/api npx vite --port 5173) &
+          VITE_PID=$!
+          sleep 4
+          npm run test:web
+          EXIT_CODE=$?
+          kill $PHP_PID $VITE_PID || true
+          exit $EXIT_CODE
+
+      - name: Upload Playwright & Unified Web Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: website-test-reports
+          path: testing/website/reports/
+
+      - name: Write Workflow Summary
+        if: always()
+        run: |
+          cat << 'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ### Website Automated Testing Summary
+          - Executed React TypeScript build (`npm run build`), `oxlint`, and Playwright E2E suite.
+          - Reports uploaded under artifact `website-test-reports`.
+          EOF

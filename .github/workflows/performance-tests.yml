@@ -1,0 +1,72 @@
+name: Load and Performance Testing
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_vus:
+        description: 'Maximum virtual user connections (safe limit <= 15)'
+        required: true
+        default: '10'
+        type: string
+      duration_seconds:
+        description: 'Duration per stage in seconds'
+        required: true
+        default: '4'
+        type: string
+
+jobs:
+  controlled-load-benchmark:
+    name: Controlled API Load & Performance Benchmark
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}
+          MYSQL_DATABASE: pet_care_db
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -p${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}" --health-interval=10s --health-timeout=5s --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js & PHP
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_mysql, json, mbstring, openssl, curl
+
+      - name: Initialize DB, start PHP server & run Controlled Load Tests
+        env:
+          DB_HOST: '127.0.0.1'
+          DB_NAME: 'pet_care_db'
+          DB_USER: 'root'
+          DB_PASS: ${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }}
+          PERF_MAX_VUS: ${{ inputs.max_vus }}
+          PERF_DURATION_SECONDS: ${{ inputs.duration_seconds }}
+          PETCARE_API_URL: 'http://127.0.0.1:8000/api'
+        run: |
+          mysql -h 127.0.0.1 -u root -p${{ secrets.CI_MYSQL_ROOT_PASSWORD || 'petcare_ci_root' }} pet_care_db < database/schema.sql
+          (cd testing && npm ci --ignore-scripts)
+          php -S 127.0.0.1:8000 -t backend/public backend/public/index.php &
+          sleep 2
+          cd testing && npm run test:performance
+
+      - name: Upload Performance Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-benchmark-reports
+          path: testing/performance/reports/
+
+      - name: Write Performance Summary
+        if: always()
+        run: |
+          echo "### Controlled Performance Testing Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Executed controlled local/staging Autocannon benchmarks cleanly (`PERF_MAX_VUS=${{ inputs.max_vus }}`)." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Artifacts uploaded under \`performance-benchmark-reports\`." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,16 @@
+{
+  "assumptions": {
+    "targetEnvironment": "Local XAMPP Apache + MySQL + Vite Dev Server (single node)",
+    "virtualVsRegisteredUsers": "Virtual users (VUs) represent concurrent HTTP connections reusing authenticated session tokens from ephemeral test accounts; they do NOT pollute permanent user tables and are cleaned up post-run.",
+    "safetyLimitNote": "Local runs cap connections <= 15 VUs for 5s per stage to avoid exhausting local PHP-CGI/Apache worker pools."
+  },
+  "profiles": [
+    { "id": "baseline_low", "label": "Baseline Low Load", "connections": 2, "durationSec": 4 },
+    { "id": "normal_load", "label": "Controlled Normal Load", "connections": 5, "durationSec": 5 },
+    { "id": "moderate_spike", "label": "Controlled Spike Load", "connections": 10, "durationSec": 5 }
+  ],
+  "thresholds": {
+    "maxP95Ms": 1000,
+    "maxErrorRatePct": 2.0
+  }
+}

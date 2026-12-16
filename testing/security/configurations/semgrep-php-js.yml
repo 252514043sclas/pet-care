@@ -1,0 +1,27 @@
+rules:
+  - id: petcare-php-dynamic-sql
+    languages: [php]
+    severity: ERROR
+    message: Potential dynamic SQL query construction; verify PDO prepare binding is used.
+    patterns:
+      - pattern-either:
+          - pattern: $PDO->query("..." . $VAR . "...")
+          - pattern: mysqli_query($CONN, "..." . $VAR . "...")
+
+  - id: petcare-php-eval
+    languages: [php]
+    severity: ERROR
+    message: Dangerous eval() usage detected in PHP backend.
+    pattern: eval(...)
+
+  - id: petcare-react-xss-sink
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: Review dangerouslySetInnerHTML usage for XSS sanitization.
+    pattern: dangerouslySetInnerHTML
+
+  - id: petcare-cors-wildcard
+    languages: [php]
+    severity: INFO
+    message: Wildcard CORS Access-Control-Allow-Origin detected; restrict allowed origins in production.
+    pattern: "header('Access-Control-Allow-Origin: *')"
